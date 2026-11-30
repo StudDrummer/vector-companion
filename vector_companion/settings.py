@@ -59,17 +59,42 @@ def _merge(base: dict, over: dict) -> dict:
     return out
 
 
+_last_good: dict | None = None
+
+
 def load() -> dict:
+    """Settings. If the file can't be read for a moment, the last good copy is used, never the defaults:
+    reading the defaults mid-write once flipped Jarvis mode to Vector mode for a second, which was enough
+    to hand his body back (and let him wander off)."""
+    global _last_good
     try:
-        return _merge(DEFAULTS, json.loads(SETTINGS_FILE.read_text()))
+        data = _merge(DEFAULTS, json.loads(SETTINGS_FILE.read_text()))
+        _last_good = data
+        return json.loads(json.dumps(data))
+    except FileNotFoundError:
+        return json.loads(json.dumps(DEFAULTS))
     except Exception:  # noqa: BLE001
+        if _last_good is not None:
+            return json.loads(json.dumps(_last_good))
+        import time as _t
+        for _ in range(5):  # another process is writing it right now
+            _t.sleep(0.05)
+            try:
+                data = _merge(DEFAULTS, json.loads(SETTINGS_FILE.read_text()))
+                _last_good = data
+                return json.loads(json.dumps(data))
+            except Exception:  # noqa: BLE001
+                continue
         return json.loads(json.dumps(DEFAULTS))
 
 
 def save(new: dict) -> dict:
     merged = _merge(load(), new)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    SETTINGS_FILE.write_text(json.dumps(merged, indent=2))
+    import threading as _th
+    tmp = SETTINGS_FILE.with_name(SETTINGS_FILE.name + f".{os.getpid()}.{_th.get_ident()}.tmp")
+    tmp.write_text(json.dumps(merged, indent=2))
+    tmp.replace(SETTINGS_FILE)  # atomic: readers see the old file or the new one, never half of it
     return merged
 
 

@@ -259,13 +259,15 @@ class Companion:
             # heartbeat
             try:
                 r = self._robot
-                self.call(lambda: r.get_battery_state(), 6, "heartbeat")
+                self.call(lambda: r.get_battery_state(), 10, "heartbeat")
                 self.hb_misses = 0
             except Exception as e:  # noqa: BLE001
                 self.hb_misses += 1
-                if self.hb_misses >= 2:  # two misses in a row: the link really is gone
+                # dropping the link frees him (his personality comes back until we reconnect), so only after
+                # three misses in a row (~40 s of silence), not a slow Wi-Fi moment
+                if self.hb_misses >= 3:
                     self.hb_misses = 0
-                    self.mark_dead(f"heartbeat failed twice: {str(e)[:80]}")
+                    self.mark_dead(f"heartbeat failed three times: {str(e)[:80]}")
                     continue
                 self._wake.wait(2)
                 self._wake.clear()
@@ -559,13 +561,13 @@ class Companion:
                 m = getattr(self.actions, "motion", None)
                 if (m and m.busy) or (self.actions.bj and self.actions.bj.active):
                     continue
-                if time.time() - last < 25:
+                if time.time() - last < 540:
                     continue
-                img = face_art.jarvis_idle(datetime.now().strftime("%-I:%M"))
+                img = face_art.jarvis_idle("")
                 with self.control(wait=2) as r:
                     self._idle_drawing = True
                     try:
-                        self.put_screen(r, img, 30)
+                        self.put_screen(r, img, 600)
                     finally:
                         self._idle_drawing = False
                 last = time.time()
@@ -1117,32 +1119,38 @@ class Companion:
         the charger and nobody asked him to be (no task running, nobody driving him for a minute), he's
         sent back. Dock lock: straight away. 'Free roam' in Drive & Camera turns this off."""
         off_since = None
+        log("off-charger watch running")
         while True:
             time.sleep(0.5)
-            r = self._robot
-            sf = safety()
-            if r is None or self.returning or (sf.get("free_roam") and not sf["dock_lock"]):
-                off_since = None
-                continue
             try:
-                st = r.status
-                if st.is_on_charger or st.is_picked_up or getattr(st, "is_being_held", False):
-                    off_since = None
-                    if st.is_on_charger or st.is_picked_up:
-                        self.home_tries, self.home_asked = 0, False
-                    continue
-            except Exception:  # noqa: BLE001
-                continue
-            m = getattr(getattr(self, "actions", None), "motion", None)
-            now = time.time()
-            if (m and m.busy) or now - self.drive_cmd.get("at", 0) < 60:
+                off_since = self._watch_step(off_since)
+            except Exception as e:  # noqa: BLE001  (a half-written settings file once killed this for good)
+                log(f"off-charger watch hiccup: {e.__class__.__name__}")
                 off_since = None
-                continue
-            off_since = off_since or now
-            wait = 1.0 if sf["dock_lock"] else (60.0 if now - getattr(self, "motion_ended", 0) < 70 else 3.0)
-            if now - off_since > wait:
-                threading.Thread(target=self._return_home, daemon=True).start()
-                off_since = None
+                time.sleep(2)
+
+    def _watch_step(self, off_since):
+        r = self._robot
+        sf = safety()
+        # Vector mode may play off the dock if you allow it; Jarvis mode never wanders, whatever the setting
+        allowed = sf.get("free_roam") and not sf["dock_lock"] and not jarvis_mode()
+        if r is None or self.returning or allowed:
+            return None
+        st = r.status
+        if st.is_on_charger or st.is_picked_up or getattr(st, "is_being_held", False):
+            if st.is_on_charger or st.is_picked_up:
+                self.home_tries, self.home_asked = 0, False
+            return None
+        m = getattr(getattr(self, "actions", None), "motion", None)
+        now = time.time()
+        if (m and m.busy) or now - self.drive_cmd.get("at", 0) < 60:
+            return None
+        off_since = off_since or now
+        wait = 1.0 if sf["dock_lock"] else (60.0 if now - getattr(self, "motion_ended", 0) < 70 else 3.0)
+        if now - off_since > wait:
+            threading.Thread(target=self._return_home, daemon=True).start()
+            return None
+        return off_since
 
     def _return_home(self):
         """Back to the dock along the desk map when he knows where he is (his own 'find the charger'

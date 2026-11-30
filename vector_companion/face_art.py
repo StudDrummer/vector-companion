@@ -337,6 +337,11 @@ def jarvis_idle(clock: str = "", phase=None) -> Image.Image:
         for i in range(8):  # little live bars
             h = 8 + 22 * abs(math.sin(p * 6.28 + i))
             d.rectangle([364 + i * 26, 340 - h, 380 + i * 26, 340], fill=(40, 120, 170))
+    else:  # held for minutes at a time (fewer screen updates over his Wi-Fi), so no clock
+        f, _ = _fit(d, "J.A.R.V.I.S.", W * K - 400, 72, mono=True, min_size=36)
+        d.text((360, 160), "J.A.R.V.I.S.", fill=WHITE, font=f, anchor="lm")
+        _label(d, 364, 236, "ONLINE  //  STANDING BY", (90, 170, 220), 26)
+        d.line([(364, 280), (W * K - 40, 280)], fill=DIM, width=3)
     return _done(im)
 
 

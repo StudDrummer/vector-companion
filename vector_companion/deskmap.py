@@ -624,6 +624,8 @@ class Driver:
                 raise
             t0 = time.time()
             while time.time() - t0 < timeout:
+                if self.cancel.is_set():
+                    raise InterruptedError("stopped")
                 try:
                     if done():
                         self.log(f"deskmap: {name} replied late but it happened")

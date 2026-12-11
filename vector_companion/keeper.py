@@ -208,6 +208,7 @@ class Keeper:
         r = self.robot
         from anki_vector.util import degrees
         self.home_tries += 1
+        self.driving = True
         log(f"sending him home ({why}), try {self.home_tries}")
         self.last_event = f"sent home: {why}"
         try:
@@ -223,6 +224,7 @@ class Keeper:
                 log("couldn't get control (someone else has him): not driving")
                 self.home_tries -= 1
                 self.busy_until = time.time() + 60
+                self.driving = False
                 return
             if getattr(r.status, "is_carrying_block", False):
                 self.call(lambda: r.behavior.place_object_on_ground_here(num_retries=1), 30)
@@ -231,11 +233,15 @@ class Keeper:
             self.call(lambda: r.behavior.drive_on_charger(), 120)
         except Exception as e:  # noqa: BLE001  (a slow reply: check whether he made it anyway)
             log(f"docking reply: {e.__class__.__name__}")
+            # a hung action can mean the link went stale (status still flows, actions don't):
+            # start the next attempt on a fresh connection
+            self.stale = True
         finally:
             try:
                 self.call(lambda: r.conn.release_control(timeout=5), 8)
             except Exception:  # noqa: BLE001
                 pass
+        self.driving = False
         if r.status.is_on_charger:
             log("back on the charger")
             self.home_tries = 0
@@ -317,6 +323,10 @@ class Keeper:
                         time.sleep(5)
                         continue
                     misses = 0
+                if getattr(self, "stale", False):
+                    self.stale = False
+                    self.drop("an action hung: fresh connection")
+                    continue
                 if time.time() - last_hb > 10:
                     last_hb = time.time()
                     try:
@@ -381,7 +391,8 @@ class Handler(BaseHTTPRequestHandler):
                 st["token"] = str(d["token"])
             save_state(st)
             k.mac_seen = time.time() if d.get("mac_connected", True) else 0.0
-            return self._send(200, {"ok": True, "status": k.status, "holding": k.reserve is not None})
+            return self._send(200, {"ok": True, "status": k.status, "holding": k.reserve is not None,
+                                    "driving": bool(getattr(k, "driving", False))})
         self._send(404, {"error": "not found"})
 
 

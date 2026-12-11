@@ -50,6 +50,9 @@ OWNER = os.environ.get("VECTOR_OWNER", "Rushil")
 QUEUED_ACTIONS = {"pickup_object", "roll_cube", "pop_a_wheelie", "place_object_on_ground_here", "look_around_in_place",
                   "turn_towards_face", "drive_off_charger", "play_animation_trigger", "play_animation", "set_lift_height", "set_head_angle", "say_text",
                   "drive_straight", "turn_in_place", "drive_on_charger"}
+# actions that can legitimately run long (searching for the charger, speaking): a timeout there isn't a stale link
+LONG_ACTIONS = {"drive_on_charger", "say_text", "pickup_object", "roll_cube", "look_around_in_place",
+                "place_object_on_ground_here", "pop_a_wheelie"}
 TIMEOUTS = {"say_text": 45, "play_animation_trigger": 20, "drive_on_charger": 120, "drive_off_charger": 30,
             "capture_single_image": 12, "request_control": 8, "release_control": 5,
             "set_screen_with_image_data": 6, "get_battery_state": 6, "connect": 20, "drive_straight": 20,
@@ -212,8 +215,21 @@ class Companion:
         link is dead is the heartbeat's job (tearing everything down on one slow call caused reconnect storms)."""
         fut = self.pool.submit(fn)
         try:
-            return fut.result(timeout=timeout)
+            res = fut.result(timeout=timeout)
+            if name in QUEUED_ACTIONS:
+                self.action_fails = []
+            return res
         except FutTimeout:
+            if name in QUEUED_ACTIONS and name not in LONG_ACTIONS:
+                # Measured on the robot 2026-12-10: the link can go bad so that every action hangs while
+                # status and battery reads still work (so the heartbeat never noticed). A fresh connection
+                # fixed it at once (10 s timeouts -> 0.6 s). Two hung actions in a minute = reconnect.
+                now = time.time()
+                self.action_fails = [t for t in getattr(self, "action_fails", []) if now - t < 60] + [now]
+                if len(self.action_fails) >= 2:
+                    self.action_fails = []
+                    self.mark_dead(f"actions stopped answering ({name}); fresh connection")
+                    raise VectorOffline("Vector's link went stale; reconnecting now. Try again in a moment.") from None
             if kill_link:
                 self.mark_dead(f"{name} got no answer in {timeout:.0f}s")
                 raise VectorOffline("Vector didn't answer. He may have dropped off Wi-Fi; reconnecting now.") from None
@@ -222,6 +238,25 @@ class Companion:
                 self.unstick = True
             self._wake.set()  # check the link now instead of in 10 s
             raise VectorOffline(f"Vector was slow to answer ({name}). Try again in a moment.") from None
+
+    def halt(self):
+        """Stop button: end whatever he is doing, including our own return-home trip and any behavior
+        (like his find-the-charger search) still running on the robot after our side gave up on it."""
+        self.halt_at = time.time()
+        c = getattr(self, "home_cancel", None)
+        if c is not None:
+            c.set()
+        r = self._robot
+        if r is None:
+            return
+        for fn in (lambda: r.conn._cancel_active(), lambda: r.behavior._abort_behavior(),
+                   lambda: r.motors.stop_all_motors()):
+            try:
+                f = self.pool.submit(fn)
+                f.result(timeout=3)
+            except Exception:  # noqa: BLE001
+                pass
+        log("stop: halted everything")
 
     def mark_dead(self, why: str):
         if self._robot is not None:
@@ -1044,6 +1079,7 @@ class Companion:
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     self.keeper_status = json.loads(resp.read() or b"{}")
                     self.keeper_status["at"] = time.time()
+                self.keeper_ok_at = time.time()
                 last_err = ""
             except Exception as e:  # noqa: BLE001
                 msg = f"{e.__class__.__name__}"
@@ -1208,9 +1244,24 @@ class Companion:
         off_since = off_since or now
         wait = 1.0 if sf["dock_lock"] else (60.0 if now - getattr(self, "motion_ended", 0) < 70 else 3.0)
         if now - off_since > wait:
+            if not self._may_drive_home():
+                return off_since
             threading.Thread(target=self._return_home, daemon=True).start()
             return None
         return off_since
+
+    def _may_drive_home(self) -> bool:
+        """Only one program may steer him home at a time (found on the robot: the keeper and this companion
+        both docking him at once fought for control and jammed his actions). With a home keeper set up,
+        this Mac drives him home only while the keeper is reachable and not already doing it; if the
+        keeper can't be reached, the keeper is the one that will act once we've been quiet for 75 s."""
+        k = S.load().get("keeper") or {}
+        if not (k.get("url") or "").strip():
+            return True
+        ks = getattr(self, "keeper_status", None) or {}
+        if time.time() - getattr(self, "keeper_ok_at", 0) > 60:
+            return False
+        return not ks.get("driving")
 
     def _return_home(self):
         """Back to the dock along the desk map when he knows where he is (his own 'find the charger'
@@ -1229,18 +1280,27 @@ class Companion:
                 return
             self.home_tries = tries + 1
             log("he's off the charger with nothing to do: sending him back")
+            started = time.time()
+            self.home_cancel = cancel = threading.Event()
             with self.control(wait=5) as r:
+                if getattr(self, "halt_at", 0) > started:
+                    return
                 m = deskmap.get()
                 if not m.anchored(r):
                     m.anchor_from_charger(r)
                 if m.anchored(r):
                     def regain():
                         self.ensure_control()
-                    d = deskmap.Driver(m, r, self.call, threading.Event(), log, self.has_control, regain)
+                    d = deskmap.Driver(m, r, self.call, cancel, log, self.has_control, regain)
                     deskmap.go_home(m, d, r, self.call, log)
                 else:
                     deskmap.prep_dock(r, self.call, log)
-                    self.call(lambda: r.behavior.drive_on_charger(), 120, "drive_on_charger")
+                    if not cancel.is_set():
+                        self.call(lambda: r.behavior.drive_on_charger(), 120, "drive_on_charger")
+        except InterruptedError:
+            log("return home stopped (stop button)")
+            self.home_tries = 2  # don't start again by itself right after being told to stop
+            self.home_asked = True
         except Exception as e:  # noqa: BLE001
             log(f"couldn't drive back to the charger ({e})")
         finally:
@@ -1940,8 +2000,10 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/stop":
                 if COMP.drive_cmd.get("lw") or COMP.drive_cmd.get("rw"):
                     COMP.drive_cmd = {"lw": 0.0, "rw": 0.0, "at": time.time()}
-                if b.get("all") and getattr(COMP.actions, "motion", None):
-                    COMP.actions.motion.stop()
+                if b.get("all"):
+                    if getattr(COMP.actions, "motion", None):
+                        COMP.actions.motion.stop()
+                    COMP.halt()  # also ends a return-home trip and anything still running on the robot
             elif u.path == "/deskmap":
                 from . import deskmap
                 m, op = deskmap.get(), b.get("op")

@@ -216,11 +216,11 @@ class Companion:
         fut = self.pool.submit(fn)
         try:
             res = fut.result(timeout=timeout)
-            if name in QUEUED_ACTIONS:
+            if name in QUEUED_ACTIONS or name == "capture_single_image":
                 self.action_fails = []
             return res
         except FutTimeout:
-            if name in QUEUED_ACTIONS and name not in LONG_ACTIONS:
+            if (name in QUEUED_ACTIONS and name not in LONG_ACTIONS) or name == "capture_single_image":
                 # Measured on the robot 2026-12-10: the link can go bad so that every action hangs while
                 # status and battery reads still work (so the heartbeat never noticed). A fresh connection
                 # fixed it at once (10 s timeouts -> 0.6 s). Two hung actions in a minute = reconnect.

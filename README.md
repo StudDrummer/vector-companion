@@ -227,7 +227,48 @@ ChatGPT's desktop app can't load local MCP servers, so use ChatGPT as Vector's *
 Regular (production) Vectors can't be SSH'd into: that needs an OSKR unlock from DDL, which isn't
 available. The SDK used here covers the camera, screen, motors, sensors, animations and speech.
 
-## 9. Examples
+## 11. Home keeper (keeps him safe while your laptop is away)
+The companion runs on your Mac, so when the laptop leaves the house (or sleeps), nothing is watching
+Vector and his own personality takes over: he leaves the charger, plays, and can fall off the desk.
+The home keeper is a small program for an always-on computer on the same Wi-Fi (a Jetson, a
+Raspberry Pi, any Linux box) that takes over whenever the Mac goes quiet.
+
+- Mac connected: the keeper does nothing.
+- Mac quiet for 75 s (or you hand over): in Jarvis mode, or with dock lock on, it keeps him still on the
+  charger and drives him back if he leaves it. In Vector mode with free roam on, he may play, but it
+  brings him home after 3 edge reactions in a minute or 15 minutes off the charger, then rests 20 minutes.
+- Only one program steers him home at a time: the keeper never drives without a confirmed control
+  grant, waits while something else is moving him, and stays passive until paired with the Mac.
+
+Install from the Mac with one command (it asks for the other computer's password over SSH; nothing
+is stored in this repo):
+
+```
+./install_keeper.sh you@jetson.local
+```
+
+It copies `vector_companion/keeper.py` and your `~/.anki_vector` robot certificate, makes a Python
+venv with `wirepod_vector_sdk`, installs a systemd service that restarts on failure, and saves the
+keeper's address in the app (Connections, "Home keeper").
+
+To hand over right away (for example before closing the laptop):
+`curl -X POST http://127.0.0.1:47801/handover -d '{"minutes":120}'`. `POST /reconnect` takes him back.
+
+Tests: `python3 tests/keeper_test.py` (every policy rule, with a fake robot).
+
+### Verified on the real robot (2026-12-10)
+- The keeper connects, holds him still, hands control back within one sync when the Mac reports in,
+  and takes over 75-80 s after the Mac goes quiet.
+- With the Mac handed over, I drove him off the charger on purpose and the keeper docked him by
+  itself, twice (108 s and 148 s). Both runs included a docking cut short by his own reflex, then
+  retried.
+- Three bugs turned up during those runs and are fixed:
+  - The keeper and the Mac fought over control.
+  - A stale link made every action time out while status reads still worked. Now two hung actions
+    trigger a fresh connection (measured: 10 s timeouts became 0.6-0.9 s).
+  - Stop didn't end a return-home trip.
+
+## 12. Examples
 - `examples/sdk_tour.py`: full SDK: animations, drawing on his face screen, camera frames, face detection.
 
 ## Troubleshooting

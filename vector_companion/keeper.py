@@ -232,10 +232,15 @@ class Keeper:
             self.call(lambda: r.behavior.set_head_angle(degrees(0)), 10)
             self.call(lambda: r.behavior.drive_on_charger(), 120)
             if not r.conn._control_events.has_control and not r.status.is_on_charger:
-                # another program (the Mac) took him over mid-drive: it's in charge, so back off
-                log("another program took control while docking: backing off")
-                self.home_tries -= 1
-                self.busy_until = time.time() + 180
+                # Seen on the robot: his own reflexes (edge/bump reactions) outrank the SDK and cut the
+                # docking short; so can the Mac. Pause 10 s and retry, but at most 4 times per trip.
+                self.interrupts = getattr(self, "interrupts", 0) + 1
+                if self.interrupts <= 4:
+                    log(f"docking interrupted (his reflex or another program); retrying in 10 s ({self.interrupts}/4)")
+                    self.home_tries -= 1
+                    self.busy_until = time.time() + 10
+                else:
+                    log("docking keeps getting interrupted: counting it as a failed try")
         except Exception as e:  # noqa: BLE001  (a slow reply: check whether he made it anyway)
             log(f"docking reply: {e.__class__.__name__}")
             # a hung action can mean the link went stale (status still flows, actions don't):
@@ -250,6 +255,7 @@ class Keeper:
         if r.status.is_on_charger:
             log("back on the charger")
             self.home_tries = 0
+            self.interrupts = 0
 
     # ---------------------------------------------------------------- loop
     def step(self):
@@ -276,7 +282,7 @@ class Keeper:
         # (the Mac, a test script); his own play can't run under our hold. Wait for stillness.
         moving = bool(getattr(st, "are_motors_moving", False) or getattr(st, "are_wheels_moving", False))
         if moving and self.reserve is not None:
-            self.busy_until = now + 20
+            self.busy_until = max(self.busy_until, now + 20)
         if st.is_on_charger or held or now < self.busy_until:
             self.off_since = None
             if st.is_on_charger:

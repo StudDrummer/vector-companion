@@ -1,0 +1,376 @@
+"""Home keeper: keeps Vector safe and in the right mode while the Mac is away.
+
+Why this exists: everything else runs on the Mac. When the Mac leaves (school, a trip) or loses Wi-Fi,
+nothing holds Vector, so his own personality takes over: he plays, leaves the charger, and on Dec 10 he
+fell off the desk. The companion's logs showed the link dropping around 7:25 every school morning and
+coming back in the evening. A Mac can't control a robot it can't reach, so this small program runs on a
+computer that stays home and on (the Jetson on the desk, a Raspberry Pi, any Linux box).
+
+What it does:
+  * While the Mac companion is connected and checking in, it does nothing (the Mac is in charge).
+  * When the Mac has been silent for 75 s, it enforces the same settings the Mac last sent:
+      - Jarvis mode, dock lock, or "Let him play" off: he stays on his charger, held still. If he's
+        off it, he's driven back (two tries), then held.
+      - Vector mode with "Let him play" on: he may play, but if he keeps finding edges (3 edge
+        reactions in a minute) or has been off the charger for 15 minutes, he's sent home and held
+        for 20 minutes.
+  * It never tries a full connection unless his port answers (failed attempts leak sockets), and it
+    restarts itself cleanly if file handles ever pile up.
+
+Only the standard library and the Vector SDK (wirepod_vector_sdk) are needed, so this file can be copied
+on its own. Run:  python3 keeper.py   (install_keeper.sh sets it up as a service).
+"""
+from __future__ import annotations
+
+import configparser
+import json
+import os
+import socket
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutTimeout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PORT = int(os.environ.get("VECTOR_KEEPER_PORT", "47811"))
+HOME = Path(os.environ.get("VECTOR_KEEPER_DIR", Path.home() / ".vector-keeper"))
+STATE = HOME / "state.json"
+LOG = HOME / "keeper.log"
+SDK_CONFIG = Path.home() / ".anki_vector" / "sdk_config.ini"
+MAC_SILENCE = 75          # s without a check-in before the keeper takes over
+PLAY_LIMIT = 15 * 60      # s of unsupervised play off the charger in Vector mode
+REST = 20 * 60            # s he's held on the charger after being sent home from play
+EDGE_LIMIT = 3            # edge reactions within EDGE_WINDOW s that mean "he's struggling at an edge"
+EDGE_WINDOW = 60
+
+DEFAULTS = {"mode": "jarvis", "safety": {"dock_lock": False, "free_roam": False}, "token": ""}
+
+
+def log(msg: str):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}"
+    print(line, flush=True)
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+        if LOG.stat().st_size > 2_000_000:  # keep the log small
+            LOG.write_text(LOG.read_text()[-500_000:])
+    except OSError:
+        pass
+
+
+def load_state() -> dict:
+    try:
+        d = json.loads(STATE.read_text())
+        return {**DEFAULTS, **d, "safety": {**DEFAULTS["safety"], **d.get("safety", {})}}
+    except Exception:  # noqa: BLE001
+        return json.loads(json.dumps(DEFAULTS))
+
+
+def save_state(d: dict):
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d))
+    tmp.replace(STATE)
+
+
+def robot_config() -> tuple[str | None, str | None]:
+    """(serial, ip) of the first robot in the SDK config."""
+    c = configparser.ConfigParser(strict=False)
+    c.read(SDK_CONFIG)
+    for sec in c.sections():
+        if c[sec].get("ip"):
+            return sec, c[sec]["ip"]
+    return None, None
+
+
+def port_open(host: str, port: int, timeout: float = 2.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def fd_count() -> int:
+    for d in ("/proc/self/fd", "/dev/fd"):
+        try:
+            return len(os.listdir(d))
+        except OSError:
+            continue
+    return 0
+
+
+class Keeper:
+    def __init__(self):
+        self.state = load_state()
+        self.mac_seen = 0.0
+        self.robot = None
+        self.reserve = None
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="keeper")
+        self.lock = threading.Lock()
+        self.status = "starting"
+        self.off_since = None
+        self.play_since = None
+        self.rest_until = 0.0
+        self.edges: list[float] = []
+        self.was_cliff = False
+        self.home_tries = 0
+        self.last_event = ""
+
+    # ---------------------------------------------------------------- policy
+    @property
+    def mac_active(self) -> bool:
+        return time.time() - self.mac_seen < MAC_SILENCE
+
+    def want_still(self) -> bool:
+        s = self.state
+        sf = s.get("safety", {})
+        return (s.get("mode") == "jarvis" or sf.get("dock_lock") or not sf.get("free_roam")
+                or time.time() < self.rest_until)
+
+    # ---------------------------------------------------------------- robot
+    def call(self, fn, timeout: float):
+        fut = self.pool.submit(fn)
+        try:
+            return fut.result(timeout=timeout)
+        except FutTimeout:
+            raise TimeoutError("Vector was slow to answer") from None
+
+    def connect(self) -> bool:
+        serial, ip = robot_config()
+        if not serial:
+            self.status = f"no robot in {SDK_CONFIG} (copy ~/.anki_vector from the Mac)"
+            return False
+        if not port_open(ip, 443):
+            self.status = f"Vector not reachable at {ip}"
+            return False
+        import anki_vector
+        r = anki_vector.Robot(serial, behavior_control_level=None, cache_animation_lists=False)
+        try:
+            self.call(lambda: r.connect(timeout=15), 20)
+        except Exception as e:  # noqa: BLE001
+            threading.Thread(target=self._quiet_disconnect, args=(r,), daemon=True).start()
+            self.status = f"connect failed: {e.__class__.__name__}"
+            return False
+        self.robot, self.serial = r, serial
+        self.status = "connected"
+        log(f"connected to {serial} at {ip}")
+        return True
+
+    @staticmethod
+    def _quiet_disconnect(r):
+        try:
+            r.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def drop(self, why: str):
+        log(f"link lost: {why}")
+        self.release_hold()
+        r, self.robot = self.robot, None
+        old, self.pool = self.pool, ThreadPoolExecutor(max_workers=4, thread_name_prefix="keeper")
+        old.shutdown(wait=False, cancel_futures=True)
+        if r is not None:
+            threading.Thread(target=self._quiet_disconnect, args=(r,), daemon=True).start()
+
+    def hold(self):
+        if self.reserve is not None or self.robot is None:
+            return
+        from anki_vector.behavior import ReserveBehaviorControl
+
+        def make():
+            rc = ReserveBehaviorControl(self.serial, behavior_activation_timeout=8)
+            rc.__enter__()
+            return rc
+        try:
+            self.reserve = self.call(make, 20)
+            log("holding him still (Mac away)")
+        except Exception as e:  # noqa: BLE001
+            log(f"couldn't hold him still: {e.__class__.__name__}")
+
+    def release_hold(self):
+        rc, self.reserve = self.reserve, None
+        if rc is not None:
+            def close():
+                try:
+                    rc.__exit__(None, None, None)
+                except Exception:  # noqa: BLE001
+                    pass
+            threading.Thread(target=close, daemon=True).start()
+
+    def go_home(self, why: str):
+        """Drive back onto the charger: put the cube down, arms down, head level, then dock."""
+        r = self.robot
+        from anki_vector.util import degrees
+        self.home_tries += 1
+        log(f"sending him home ({why}), try {self.home_tries}")
+        self.last_event = f"sent home: {why}"
+        try:
+            self.call(lambda: r.conn.request_control(timeout=10), 12)
+            t0 = time.time()
+            while time.time() - t0 < 10 and not r.conn._control_events.has_control:
+                time.sleep(0.1)
+            if getattr(r.status, "is_carrying_block", False):
+                self.call(lambda: r.behavior.place_object_on_ground_here(num_retries=1), 30)
+            self.call(lambda: r.behavior.set_lift_height(0.0), 10)
+            self.call(lambda: r.behavior.set_head_angle(degrees(0)), 10)
+            self.call(lambda: r.behavior.drive_on_charger(), 120)
+        except Exception as e:  # noqa: BLE001  (a slow reply: check whether he made it anyway)
+            log(f"docking reply: {e.__class__.__name__}")
+        finally:
+            try:
+                self.call(lambda: r.conn.release_control(timeout=5), 8)
+            except Exception:  # noqa: BLE001
+                pass
+        if r.status.is_on_charger:
+            log("back on the charger")
+            self.home_tries = 0
+
+    # ---------------------------------------------------------------- loop
+    def step(self):
+        r = self.robot
+        now = time.time()
+        if self.mac_active:
+            # the Mac companion is in charge; get out of its way
+            if self.reserve is not None:
+                log("Mac is back: handing over")
+                self.release_hold()
+            self.off_since = self.play_since = None
+            self.edges.clear()
+            self.status = "Mac in charge"
+            return
+        st = r.status
+        held = st.is_picked_up or getattr(st, "is_being_held", False)
+        # edge reactions (rising edges of the cliff flag)
+        if st.is_cliff_detected and not self.was_cliff:
+            self.edges = [t for t in self.edges if now - t < EDGE_WINDOW] + [now]
+            log(f"edge detected ({len(self.edges)} in the last minute)")
+        self.was_cliff = bool(st.is_cliff_detected)
+
+        if st.is_on_charger or held:
+            self.off_since = None
+            if st.is_on_charger:
+                self.play_since = None
+                self.home_tries = 0
+        else:
+            self.off_since = self.off_since or now
+            self.play_since = self.play_since or now
+
+        if self.want_still():
+            self.status = "keeping him still (Mac away)"
+            if not st.is_on_charger and not held and self.off_since and now - self.off_since > 3:
+                if self.home_tries < 2:
+                    self.release_hold()  # the hold blocks driving; docking takes control itself
+                    self.go_home("Jarvis mode / dock lock while the Mac is away")
+                    self.off_since = None
+                elif self.home_tries == 2:
+                    self.home_tries += 1
+                    log("couldn't get back to the charger twice: holding him where he is")
+            self.hold()
+            return
+
+        # Vector mode, playing allowed
+        self.release_hold()
+        self.status = "letting him play (Mac away)"
+        struggling = len([t for t in self.edges if now - t < EDGE_WINDOW]) >= EDGE_LIMIT
+        too_long = self.play_since and now - self.play_since > PLAY_LIMIT
+        if (struggling or too_long) and not held and not st.is_on_charger and self.home_tries < 2:
+            why = "kept finding edges" if struggling else "played off the charger for 15 minutes"
+            self.go_home(why)
+            self.rest_until = time.time() + REST
+            self.edges.clear()
+
+    def run(self):
+        log(f"keeper starting (port {PORT})")
+        misses = 0
+        last_hb = 0.0
+        while True:
+            try:
+                if fd_count() > 500:
+                    log("file handles piling up: restarting cleanly")
+                    os._exit(3)
+                if self.robot is None:
+                    if not self.connect():
+                        time.sleep(5)
+                        continue
+                    misses = 0
+                if time.time() - last_hb > 10:
+                    last_hb = time.time()
+                    try:
+                        self.call(lambda: self.robot.get_battery_state(), 10)
+                        misses = 0
+                    except Exception as e:  # noqa: BLE001
+                        misses += 1
+                        if misses >= 3:
+                            self.drop(f"heartbeat failed three times ({e.__class__.__name__})")
+                            continue
+                self.step()
+            except Exception as e:  # noqa: BLE001  (never die: this is the safety net)
+                log(f"keeper hiccup: {e.__class__.__name__}: {e}")
+                time.sleep(2)
+            time.sleep(0.5)
+
+
+KEEPER: Keeper | None = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code: int, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self, d: dict | None = None) -> bool:
+        tok = KEEPER.state.get("token") or ""
+        given = self.headers.get("X-Keeper-Token") or (d or {}).get("token") or ""
+        return not tok or given == tok  # the first sync sets the token
+
+    def do_GET(self):
+        k = KEEPER
+        if self.path.startswith("/health"):
+            return self._send(200, {"ok": True, "connected": k.robot is not None, "status": k.status,
+                                    "mac_active": k.mac_active, "holding": k.reserve is not None,
+                                    "mode": k.state.get("mode"), "last_event": k.last_event,
+                                    "mac_seen_s_ago": round(time.time() - k.mac_seen) if k.mac_seen else None})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        k = KEEPER
+        try:
+            d = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        except Exception:  # noqa: BLE001
+            return self._send(400, {"error": "bad json"})
+        if not self._authorized(d):
+            return self._send(403, {"error": "wrong token"})
+        if self.path == "/sync":
+            st = k.state
+            if d.get("mode") in ("jarvis", "vector"):
+                st["mode"] = d["mode"]
+            if isinstance(d.get("safety"), dict):
+                st["safety"] = {kk: bool(v) for kk, v in d["safety"].items() if kk in ("dock_lock", "free_roam")}
+            if d.get("token") and not st.get("token"):
+                st["token"] = str(d["token"])
+            save_state(st)
+            k.mac_seen = time.time() if d.get("mac_connected", True) else 0.0
+            return self._send(200, {"ok": True, "status": k.status, "holding": k.reserve is not None})
+        self._send(404, {"error": "not found"})
+
+
+def main():
+    global KEEPER
+    KEEPER = Keeper()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    KEEPER.run()
+
+
+if __name__ == "__main__":
+    main()

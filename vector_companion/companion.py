@@ -73,6 +73,30 @@ def play_trigger(r, name: str):
         return r.anim.play_animation_trigger(trig)
 
 
+def vector_ip(serial: str) -> str | None:
+    """His IP from the SDK config (wire-pod keeps it up to date)."""
+    import configparser
+    from .sdk_setup import CONFIG
+    try:
+        c = configparser.ConfigParser(strict=False)
+        c.read(CONFIG)
+        for sec in c.sections():
+            if sec.lower() == (serial or "").lower():
+                return c[sec].get("ip")
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def port_open(host: str, port: int, timeout: float) -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 class VectorOffline(RuntimeError):
     pass
 
@@ -374,6 +398,11 @@ class Companion:
         from anki_vector.events import Events
         from .sdk_setup import ensure_config
         self.serial = ensure_config(WIREPOD)
+        ip = vector_ip(self.serial)
+        if ip and not port_open(ip, 443, 2.5):
+            # He's off, asleep, or this Mac is on another network (at school). A full SDK connect attempt here
+            # leaks a few sockets each time; every 5 s for a whole school day that forced restarts every ~2 h.
+            raise VectorOffline(f"Vector isn't reachable at {ip} (is this Mac on the same Wi-Fi?)")
         r = anki_vector.Robot(self.serial, behavior_control_level=None, enable_face_detection=True,
                               enable_nav_map_feed=True, cache_animation_lists=False)
         fut = self.pool.submit(lambda: r.connect(timeout=15))
@@ -991,6 +1020,37 @@ class Companion:
     # ------------------------------------------------------------ desk map upkeep + desk fence
     def desk_changed(self):
         self.desk_objects_for = None  # re-tell his own planner where things are
+
+    def _keeper_loop(self):
+        """Every 20 s, tell the home keeper (if there is one) that this Mac is connected and in charge,
+        and which mode/safety settings to enforce if we go quiet. It takes over 75 s after we stop."""
+        import urllib.request
+        last_err = ""
+        while True:
+            time.sleep(20)
+            try:
+                k = S.load().get("keeper") or {}
+                url = (k.get("url") or "").rstrip("/")
+                if not url:
+                    continue
+                sf = safety()
+                body = json.dumps({"mode": "jarvis" if jarvis_mode() else "vector", "token": k.get("token", ""),
+                                   "mac_connected": bool(self.connected),
+                                   "safety": {"dock_lock": bool(sf.get("dock_lock")),
+                                              "free_roam": bool(sf.get("free_roam"))}}).encode()
+                req = urllib.request.Request(url + "/sync", data=body, method="POST",
+                                             headers={"Content-Type": "application/json",
+                                                      "X-Keeper-Token": k.get("token", "")})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.keeper_status = json.loads(resp.read() or b"{}")
+                    self.keeper_status["at"] = time.time()
+                last_err = ""
+            except Exception as e:  # noqa: BLE001
+                msg = f"{e.__class__.__name__}"
+                if msg != last_err:
+                    log(f"home keeper unreachable ({msg})")
+                    last_err = msg
+                self.keeper_status = {"error": msg, "at": time.time()}
 
     def _desk_loop(self):
         """Keeps the desk map tied to his dock, adds what he finds whenever he drives (even on his own in
@@ -1816,6 +1876,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "speaking": time.time() < COMP.speaking_until, "voice": COMP.voice_engine(),
                                         "cube": COMP.cube_connected, "pose": COMP.pose_now(),
                                         "mode": "jarvis" if jarvis_mode() else "vector",
+                                        "keeper": getattr(COMP, "keeper_status", None),
                                         "busy": (COMP.actions.motion.busy if getattr(COMP.actions, "motion", None) else None)})
             if u.path == "/reminders":
                 return self._send(200, {"reminders": COMP.reminders.items})
@@ -2091,6 +2152,7 @@ def main():
     COMP.reminders = Reminders(COMP)
     threading.Thread(target=COMP._jarvis_face_loop, daemon=True).start()
     threading.Thread(target=COMP._desk_loop, daemon=True).start()
+    threading.Thread(target=COMP._keeper_loop, daemon=True).start()
     _quiet_sdk_logs()
     threading.Timer(20, _quiet_sdk_logs).start()  # again once the SDK has connected and added its loggers
     COMP.resume_focus()

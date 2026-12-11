@@ -536,6 +536,7 @@ let SET = null;
 const KEY_HELP = { anthropic: ["Anthropic API key", "console.anthropic.com"], chatgpt: ["OpenAI API key", "platform.openai.com"],
   gemini: ["Gemini API key", "aistudio.google.com (free tier available)"] };
 async function loadConnections() {
+  loadKeeper();
   let c = {}; try { c = await api("/api/connections"); } catch { return; }
   $("#cv-url").value = c.canvas_url || "";
   if (c.github) $("#gh-token").placeholder = "Connected as " + c.github + " (paste a new token to replace)";
@@ -545,12 +546,19 @@ $("#conn-save").addEventListener("click", async () => {
   await tryApi("/api/connections", { canvas_url: $("#cv-url").value.trim(), canvas_token: $("#cv-token").value.trim(), canvas_ics: $("#cv-ics").value.trim(), github_token: $("#gh-token").value.trim() }, "Saved");
   $("#cv-token").value = ""; $("#cv-ics").value = ""; $("#gh-token").value = ""; loadConnections();
 });
+setTimeout(loadKeeper, 1500);
 $("#conn-test").addEventListener("click", async () => {
   $("#cv-sub").textContent = "Checking..."; $("#gh-sub").textContent = "Checking..."; $("#cal-sub").textContent = "Checking (macOS may ask to allow Calendar)...";
   let r = {}; try { r = await api("/api/connections/test", {}); } catch { }
   $("#cv-sub").textContent = r.canvas || "No answer"; $("#cal-sub").textContent = r.calendar || "No answer";
   $("#gh-sub").textContent = r.github || "No answer";
 });
+async function loadKeeper() {
+  let h = {}; try { h = await api("/api/companion/health"); } catch { }
+  const k = h.keeper;
+  $("#kp-state").innerHTML = !k ? '<span class="mute">Not set up</span>' : k.error ? `<span class="warn">Unreachable</span>`
+    : `<span class="ok">${esc(k.status || "OK")}</span>`;
+}
 async function loadReports() {
   let r = {}; try { r = await api("/api/reports"); } catch { return; }
   $("#oj-state").innerHTML = r.openjarvis ? '<span class="ok">Running</span>' : '<span class="mute">Not running</span>';

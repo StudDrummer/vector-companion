@@ -34,6 +34,9 @@ DEFAULTS: dict = {
     },
     "quiet_hours": {"enabled": False, "start": "22:30", "end": "07:00"},
     "mode": "",  # "jarvis" or "vector" (set from the app; empty = follow persona.style)
+    # the home keeper (keeper.py on an always-on computer at home): holds him to these settings while
+    # this Mac is away. url like http://jetson.local:47811; set by install_keeper.sh
+    "keeper": {"url": "", "token": ""},
     "persona": {"style": "vector"},
     "safety": {"dock_lock": True, "keep_still": True, "desk_fence": True},
     "companion": {"pet_hearts": True, "greetings": True, "morning_briefing": True,

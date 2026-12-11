@@ -231,6 +231,11 @@ class Keeper:
             self.call(lambda: r.behavior.set_lift_height(0.0), 10)
             self.call(lambda: r.behavior.set_head_angle(degrees(0)), 10)
             self.call(lambda: r.behavior.drive_on_charger(), 120)
+            if not r.conn._control_events.has_control and not r.status.is_on_charger:
+                # another program (the Mac) took him over mid-drive: it's in charge, so back off
+                log("another program took control while docking: backing off")
+                self.home_tries -= 1
+                self.busy_until = time.time() + 180
         except Exception as e:  # noqa: BLE001  (a slow reply: check whether he made it anyway)
             log(f"docking reply: {e.__class__.__name__}")
             # a hung action can mean the link went stale (status still flows, actions don't):

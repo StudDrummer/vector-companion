@@ -296,6 +296,11 @@ class Companion:
     def _connect_loop(self):
         while True:
             self._fd_check()
+            if self._robot is None and time.time() < getattr(self, "handed_over_until", 0):
+                self.error = "handed over to the home keeper"
+                self._wake.wait(5)
+                self._wake.clear()
+                continue
             if self._robot is None:
                 if len([t for t in self.deaths if time.time() - t < 120]) >= 4:
                     self.error = "connection keeps dropping; waiting 30 s before trying again"
@@ -1059,18 +1064,22 @@ class Companion:
     def _keeper_loop(self):
         """Every 20 s, tell the home keeper (if there is one) that this Mac is connected and in charge,
         and which mode/safety settings to enforce if we go quiet. It takes over 75 s after we stop."""
-        import urllib.request
-        last_err = ""
         while True:
             time.sleep(20)
+            self.keeper_sync_now()
+
+    def keeper_sync_now(self):
+        import urllib.request
+        last_err = getattr(self, "_keeper_err", "")
+        if True:
             try:
                 k = S.load().get("keeper") or {}
                 url = (k.get("url") or "").rstrip("/")
                 if not url:
-                    continue
+                    return
                 sf = safety()
                 body = json.dumps({"mode": "jarvis" if jarvis_mode() else "vector", "token": k.get("token", ""),
-                                   "mac_connected": bool(self.connected),
+                                   "mac_connected": bool(self.connected) and time.time() >= getattr(self, "handed_over_until", 0),
                                    "safety": {"dock_lock": bool(sf.get("dock_lock")),
                                               "free_roam": bool(sf.get("free_roam"))}}).encode()
                 req = urllib.request.Request(url + "/sync", data=body, method="POST",
@@ -1080,12 +1089,12 @@ class Companion:
                     self.keeper_status = json.loads(resp.read() or b"{}")
                     self.keeper_status["at"] = time.time()
                 self.keeper_ok_at = time.time()
-                last_err = ""
+                self._keeper_err = ""
             except Exception as e:  # noqa: BLE001
                 msg = f"{e.__class__.__name__}"
                 if msg != last_err:
                     log(f"home keeper unreachable ({msg})")
-                    last_err = msg
+                self._keeper_err = msg
                 self.keeper_status = {"error": msg, "at": time.time()}
 
     def _desk_loop(self):
@@ -1253,15 +1262,16 @@ class Companion:
     def _may_drive_home(self) -> bool:
         """Only one program may steer him home at a time (found on the robot: the keeper and this companion
         both docking him at once fought for control and jammed his actions). With a home keeper set up,
-        this Mac drives him home only while the keeper is reachable and not already doing it; if the
-        keeper can't be reached, the keeper is the one that will act once we've been quiet for 75 s."""
+        this Mac waits while the keeper reports it is docking him; the keeper backs off whenever this Mac
+        takes control (tested on the robot)."""
         k = S.load().get("keeper") or {}
         if not (k.get("url") or "").strip():
             return True
         ks = getattr(self, "keeper_status", None) or {}
-        if time.time() - getattr(self, "keeper_ok_at", 0) > 60:
-            return False
-        return not ks.get("driving")
+        fresh = time.time() - getattr(self, "keeper_ok_at", 0) < 60
+        # the keeper is docking him right now: wait. Otherwise this Mac does it (if the keeper can't hear us,
+        # it backs off by itself the moment we take control, which is how the two never fight)
+        return not (fresh and ks.get("driving"))
 
     def _return_home(self):
         """Back to the dock along the desk map when he knows where he is (his own 'find the charger'
@@ -2122,7 +2132,15 @@ class Handler(BaseHTTPRequestHandler):
                         time.sleep(2)
                 threading.Thread(target=relaunch, daemon=True).start()
             elif u.path == "/reconnect":
+                COMP.handed_over_until = 0
                 COMP.mark_dead("manual reconnect")
+            elif u.path == "/handover":
+                # let the home keeper look after him (e.g. before closing the laptop): disconnect now and
+                # tell the keeper at once, instead of it noticing 75 s later. /reconnect ends it early.
+                mins = max(1.0, min(float(b.get("minutes", 60)), 24 * 60))
+                COMP.handed_over_until = time.time() + mins * 60
+                COMP.mark_dead("handed over to the home keeper")
+                threading.Thread(target=COMP.keeper_sync_now, daemon=True).start()
             else:
                 return self._send(404, {"error": "not found"})
             return self._send(200, {"ok": True})

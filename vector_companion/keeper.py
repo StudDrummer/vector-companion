@@ -118,6 +118,7 @@ class Keeper:
         self.was_cliff = False
         self.home_tries = 0
         self.last_event = ""
+        self.busy_until = 0.0
 
     # ---------------------------------------------------------------- policy
     @property
@@ -198,7 +199,9 @@ class Keeper:
                     rc.__exit__(None, None, None)
                 except Exception:  # noqa: BLE001
                     pass
-            threading.Thread(target=close, daemon=True).start()
+            t = threading.Thread(target=close, daemon=True)
+            t.start()
+            t.join(6)  # finish letting go before anyone asks for control again
 
     def go_home(self, why: str):
         """Drive back onto the charger: put the cube down, arms down, head level, then dock."""
@@ -208,10 +211,19 @@ class Keeper:
         log(f"sending him home ({why}), try {self.home_tries}")
         self.last_event = f"sent home: {why}"
         try:
-            self.call(lambda: r.conn.request_control(timeout=10), 12)
+            try:
+                self.call(lambda: r.conn.request_control(timeout=10), 12)
+            except Exception:  # noqa: BLE001  (py3.10 raises asyncio.TimeoutError here; check below)
+                pass
             t0 = time.time()
-            while time.time() - t0 < 10 and not r.conn._control_events.has_control:
+            while time.time() - t0 < 5 and not r.conn._control_events.has_control:
                 time.sleep(0.1)
+            if not r.conn._control_events.has_control:
+                # something else (usually the Mac companion) is driving him: never fight it
+                log("couldn't get control (someone else has him): not driving")
+                self.home_tries -= 1
+                self.busy_until = time.time() + 60
+                return
             if getattr(r.status, "is_carrying_block", False):
                 self.call(lambda: r.behavior.place_object_on_ground_here(num_retries=1), 30)
             self.call(lambda: r.behavior.set_lift_height(0.0), 10)
@@ -249,7 +261,12 @@ class Keeper:
             log(f"edge detected ({len(self.edges)} in the last minute)")
         self.was_cliff = bool(st.is_cliff_detected)
 
-        if st.is_on_charger or held:
+        # wheels/lift/head moving while we hold him means another program is steering him
+        # (the Mac, a test script); his own play can't run under our hold. Wait for stillness.
+        moving = bool(getattr(st, "are_motors_moving", False) or getattr(st, "are_wheels_moving", False))
+        if moving and self.reserve is not None:
+            self.busy_until = now + 20
+        if st.is_on_charger or held or now < self.busy_until:
             self.off_since = None
             if st.is_on_charger:
                 self.play_since = None
@@ -260,7 +277,10 @@ class Keeper:
 
         if self.want_still():
             self.status = "keeping him still (Mac away)"
-            if not st.is_on_charger and not held and self.off_since and now - self.off_since > 3:
+            if not self.state.get("token"):
+                # not paired with the Mac yet: never drive, only keep him still
+                self.status = "keeping him still (not paired with the Mac yet)"
+            elif not st.is_on_charger and not held and self.off_since and now - self.off_since > 8:
                 if self.home_tries < 2:
                     self.release_hold()  # the hold blocks driving; docking takes control itself
                     self.go_home("Jarvis mode / dock lock while the Mac is away")
@@ -276,7 +296,8 @@ class Keeper:
         self.status = "letting him play (Mac away)"
         struggling = len([t for t in self.edges if now - t < EDGE_WINDOW]) >= EDGE_LIMIT
         too_long = self.play_since and now - self.play_since > PLAY_LIMIT
-        if (struggling or too_long) and not held and not st.is_on_charger and self.home_tries < 2:
+        if ((struggling or too_long) and not held and not st.is_on_charger and self.home_tries < 2
+                and self.state.get("token") and now >= self.busy_until):
             why = "kept finding edges" if struggling else "played off the charger for 15 minutes"
             self.go_home(why)
             self.rest_until = time.time() + REST

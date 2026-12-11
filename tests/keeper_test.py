@@ -17,10 +17,14 @@ class Robot:
         ev = types.SimpleNamespace(has_control=False)
         def req(timeout=10): ev.has_control = True; LOG.append("control")
         def rel(timeout=10): ev.has_control = False
-        self.conn = types.SimpleNamespace(request_control=req, release_control=rel, _control_events=ev)
+        self.conn = types.SimpleNamespace(request_control=req, release_control=rel, _control_events=ev,
+                                          _cancel_active=lambda: LOG.append("cancel"))
+        self.motors = types.SimpleNamespace(stop_all_motors=lambda: None)
+        self.world = types.SimpleNamespace(charger=None)
         def dock(): LOG.append("dock"); self.status.is_on_charger = True
         self.behavior = types.SimpleNamespace(drive_on_charger=dock, set_lift_height=lambda h: None,
-                                              set_head_angle=lambda a: None, place_object_on_ground_here=lambda **k: None)
+                                              set_head_angle=lambda a: None, place_object_on_ground_here=lambda **k: None,
+                                              turn_in_place=lambda a: LOG.append("turn"), _abort_behavior=lambda: LOG.append("abort"))
     def connect(self, timeout=15): pass
     def disconnect(self): pass
     def get_battery_state(self): return 1
@@ -49,7 +53,7 @@ r.status.is_on_charger = False; k.home_tries = 0
 for _ in range(3):
     k.step(); k.off_since = (k.off_since or time.time()) - 9
 k.step(); k.step()
-check("two failed dockings then stays put", LOG.count("dock-fail") == 2 and k.reserve is not None)
+check("two failed tries (2 searches each) then stays put", LOG.count("dock-fail") == 4 and k.reserve is not None)
 # 5. Mac comes back: hands over
 k.mac_seen = time.time(); k.step()
 check("Mac back: hold released", k.reserve is None)
@@ -109,3 +113,21 @@ k6.robot.behavior.drive_on_charger = dock_lost
 k6.step(); k6.off_since = time.time() - 9; k6.step()
 check("docking interrupted: retry in 10 s, no failed try counted", k6.home_tries == 0 and 5 < k6.busy_until - time.time() <= 10)
 print("ALL KEEPER TESTS PASSED (3)")
+
+# 15. Jetson lessons: clears leftovers on the robot first, turns around when the charger isn't in sight,
+#     and searches a second time (after a 90 degree turn) before giving up the try
+k7 = fresh(); k7.step(); r7 = k7.robot; r7.status.is_on_charger = False
+calls = []
+def dock7():
+    calls.append(1); LOG.append("dock")
+    if len(calls) == 2: r7.status.is_on_charger = True
+r7.behavior.drive_on_charger = dock7
+LOG.clear(); k7.step(); k7.off_since = time.time() - 9; k7.step()
+check("clears robot-side leftovers before docking", LOG.index("abort") < LOG.index("dock"))
+check("turns around when the charger isn't in sight", LOG.index("turn") < LOG.index("dock"))
+check("second search after a miss docks him", len(calls) == 2 and r7.status.is_on_charger and k7.home_tries == 0)
+k8 = fresh(); k8.step(); k8.robot.status.is_on_charger = False
+k8.robot.world.charger = types.SimpleNamespace(time_since_last_seen=3.0)
+LOG.clear(); k8.step(); k8.off_since = time.time() - 9; k8.step()
+check("charger in sight: no turn", "turn" not in LOG and "dock" in LOG)
+print("ALL KEEPER TESTS PASSED (4)")

@@ -203,6 +203,23 @@ class Keeper:
             t.start()
             t.join(6)  # finish letting go before anyone asks for control again
 
+    def abort_robot_side(self):
+        """Stop whatever is still running on the robot itself (a charger search, a turn) and the wheels."""
+        r = self.robot
+        for fn in (lambda: r.conn._cancel_active(), lambda: r.behavior._abort_behavior(),
+                   lambda: r.motors.stop_all_motors()):
+            try:
+                self.call(fn, 4)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def charger_seen_recently(self, within: float = 20.0) -> bool:
+        try:
+            ch = self.robot.world.charger
+            return ch is not None and ch.time_since_last_seen < within
+        except Exception:  # noqa: BLE001
+            return False
+
     def go_home(self, why: str):
         """Drive back onto the charger: put the cube down, arms down, head level, then dock."""
         r = self.robot
@@ -226,11 +243,30 @@ class Keeper:
                 self.busy_until = time.time() + 60
                 self.driving = False
                 return
+            # Jetson run 2026-12-10: try 2 hung on its first command because try 1's charger search was
+            # still running on the robot (dropping our connection doesn't stop it). Clear it first.
+            self.abort_robot_side()
             if getattr(r.status, "is_carrying_block", False):
                 self.call(lambda: r.behavior.place_object_on_ground_here(num_retries=1), 30)
             self.call(lambda: r.behavior.set_lift_height(0.0), 10)
             self.call(lambda: r.behavior.set_head_angle(degrees(0)), 10)
-            self.call(lambda: r.behavior.drive_on_charger(), 120)
+            # His charger search only works if he can see the charger's marker. Off the charger he is
+            # usually facing away from it (he drives off forwards), so if he hasn't seen it lately,
+            # turn around first. Jetson run: a 120 s blind search that never found it.
+            if not self.charger_seen_recently():
+                log("charger not in sight: turning around to look for it")
+                self.call(lambda: r.behavior.turn_in_place(degrees(180)), 15)
+                time.sleep(1.0)
+            for attempt in (1, 2):
+                try:
+                    self.call(lambda: r.behavior.drive_on_charger(), 60)
+                except TimeoutError:
+                    self.abort_robot_side()
+                if r.status.is_on_charger or not r.conn._control_events.has_control:
+                    break
+                if attempt == 1:
+                    log("didn't find the charger: turning 90 degrees and searching again")
+                    self.call(lambda: r.behavior.turn_in_place(degrees(90)), 15)
             if not r.conn._control_events.has_control and not r.status.is_on_charger:
                 # Seen on the robot: his own reflexes (edge/bump reactions) outrank the SDK and cut the
                 # docking short; so can the Mac. Pause 10 s and retry, but at most 4 times per trip.
@@ -243,6 +279,7 @@ class Keeper:
                     log("docking keeps getting interrupted: counting it as a failed try")
         except Exception as e:  # noqa: BLE001  (a slow reply: check whether he made it anyway)
             log(f"docking reply: {e.__class__.__name__}")
+            self.abort_robot_side()
             # a hung action can mean the link went stale (status still flows, actions don't):
             # start the next attempt on a fresh connection
             self.stale = True

@@ -13,6 +13,7 @@ SSHO=(-o ControlMaster=auto -o ControlPath="$CTL" -o ControlPersist=120)
 trap 'ssh -o ControlPath="$CTL" -O exit "$HOST" 2>/dev/null || true' EXIT
 
 python3 -m py_compile vector_companion/keeper.py
+ssh "${SSHO[@]}" -fN "$HOST"   # open the shared connection first, so the password is asked only once
 scp "${SSHO[@]}" -q vector_companion/keeper.py "$HOST:~/vector-keeper/keeper.py"
 ssh "${SSHO[@]}" -t "$HOST" "sudo systemctl restart vector-keeper && sleep 4 && systemctl --no-pager --lines=3 status vector-keeper | head -8"
 HOSTNAME_ONLY="${HOST#*@}"

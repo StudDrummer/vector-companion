@@ -31,6 +31,7 @@ scp() { command scp "${SSHO[@]}" "$@"; }
 trap 'command ssh -o ControlPath="$CTL" -O exit "$HOST" 2>/dev/null || true' EXIT
 
 echo "0/4  Checking $HOST ..."
+ssh -fN "$HOST"   # open the shared connection first, so the password is asked only once
 REMOTE_HOME="$(ssh "$HOST" 'echo $HOME')"
 # Python 3.8+ is needed (JetPack 4 ships 3.6; it has python3.8 as an extra package)
 PYR="$(ssh "$HOST" 'for p in python3.12 python3.11 python3.10 python3.9 python3.8 python3; do

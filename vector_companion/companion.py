@@ -332,6 +332,10 @@ class Companion:
                     self._connect()
                     self.error = None
                     log(f"connected to {self.serial}")
+                    if jarvis_mode() or S.in_quiet_hours():
+                        # take his body right away (overnight logs showed an 8-10 s gap after each
+                        # reconnect before the 2 s Jarvis loop got it back)
+                        threading.Thread(target=self._grab_now, daemon=True).start()
                     threading.Thread(target=self._connect_cube, daemon=True).start()
                 except Exception as e:  # noqa: BLE001
                     self.error = f"{e.__class__.__name__}: {e}"[:200]
@@ -556,6 +560,15 @@ class Companion:
                 log("he stopped handing over control (control channel stuck): reconnecting")
                 self.mark_dead("control channel stuck")
         raise VectorOffline("Vector didn't hand over control. Try again in a moment.")
+
+    def _grab_now(self):
+        for _ in range(3):
+            try:
+                with self.control(wait=3):
+                    pass
+                return
+            except Exception:  # noqa: BLE001
+                time.sleep(1)
 
     def _reassert_control(self):
         """Found and reproduced 2026-12-11: when another program (the home keeper restarting, a test
@@ -1163,11 +1176,29 @@ class Companion:
                     log(f"night mode: {e.__class__.__name__}: {e}")
                     self._night_err = str(e)
 
+    def _night_watch(self):
+        """Proof for the morning: every 30 s at night, read his own status flags (is he playing an
+        animation or a sound, are his motors moving, is he off the charger). Anything seen is logged with
+        the time and counted; at 9 am a one-line night report goes in the log."""
+        try:
+            st = self._robot.status
+            flags = {"animating (sound/face/motion)": bool(st.is_animating),
+                     "motors moving": bool(st.are_motors_moving or st.are_wheels_moving),
+                     "off the charger": not st.is_on_charger}
+        except Exception:  # noqa: BLE001
+            return
+        counts = self.__dict__.setdefault("night_counts", {})
+        for k, v in flags.items():
+            if v:
+                counts[k] = counts.get(k, 0) + 1
+                log(f"night watch: {k}")
+
     def _night_step(self):
         if self._robot is None:
             return
         night = S.in_quiet_hours()
         if night:
+            self._night_watch()
             # Hold his body at normal priority all night: under that his own behaviors (falling asleep,
             # snoring, wandering) can't run. Re-take it if it was lost; if he moves anyway while we hold
             # him and nothing of ours is running, the link has gone stale: reconnect.
@@ -1201,6 +1232,10 @@ class Companion:
             if ok:
                 S.save({"night_state": {"muted": False, "day_volume": day}})
                 log(f"night over: volume back to {VOLUME_NAMES[day]}")
+                nw = getattr(self, "night_counts", None) or {}
+                log("night report: " + (", ".join(f"{k} {v}x" for k, v in nw.items()) if nw
+                                         else "on the charger, no animation, no movement all night"))
+                self.night_counts = {}
 
     def _keeper_loop(self):
         """Every 20 s, tell the home keeper (if there is one) that this Mac is connected and in charge,

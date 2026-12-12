@@ -197,19 +197,24 @@ class Motion:
         """The cube, looking for it (turning in place) if he can't see it yet. Works from what his camera
         sees, so it doesn't need the cube's Bluetooth link (that's only for lights and taps)."""
         from .companion import log
-        cube = r.world.connected_light_cube
-        if cube is None:
-            try:
-                self.c.cube_pool.submit(r.world.connect_cube).result(timeout=25)
-                cube = r.world.connected_light_cube
-            except Exception as e:  # noqa: BLE001
-                log(f"motion: cube bluetooth not connected ({e.__class__.__name__}); finding it by sight")
-        cube = cube or r.world._light_cube.get(next(iter(r.world._light_cube)))
+        # Tested 2026-12-11: asking for the cube's Bluetooth link here (it timed out, but kept running on
+        # the robot) is what took control away in the middle of the pick-up. The pick-up works by sight
+        # alone (measured: 8-12 s, picked up, with no Bluetooth), so don't touch Bluetooth during a task.
         since = time.time() - 3
+
+        def find():
+            for o in list(r.world.visible_objects):
+                if "LightCube" in type(o).__name__:
+                    return o
+            return r.world.connected_light_cube or next(iter(r.world._light_cube.values()), None)
+
+        cube = find()
 
         def seen():
             # is_visible lapses about a second after the last sighting, so a glimpse mid-turn was missed;
             # any sighting since the search began counts
+            nonlocal cube
+            cube = find() or cube
             t = getattr(cube, "last_observed_time", None) if cube else None
             return bool(cube and (cube.is_visible or (t and t > since)))
         log(f"motion: cube connected={bool(r.world.connected_light_cube)} visible={seen()} "
@@ -297,8 +302,10 @@ class Motion:
             for attempt in (1, 2):
                 try:
                     res = self._call(lambda: r.behavior.pickup_object(cube, num_retries=1), 90, "pickup_object")
-                except Exception:  # noqa: BLE001
-                    res = None
+                except Exception as e:  # noqa: BLE001
+                    res = f"{e.__class__.__name__}: {e}"[:120]
+                if res is None:
+                    res = "cancelled (control lost)" if not ok_ctl() else "no reply"
                 if r.status.is_carrying_block:
                     break
                 if not ok_ctl():  # one of his reflexes interrupted the pick-up: take back over and try once more

@@ -238,6 +238,7 @@ class Companion:
             res = fut.result(timeout=timeout)
             if name in QUEUED_ACTIONS or name == "capture_single_image":
                 self.action_fails = []
+                self.last_action_ok = time.time()
             return res
         except FutTimeout:
             if (name in QUEUED_ACTIONS and name not in LONG_ACTIONS) or name == "capture_single_image":
@@ -502,6 +503,11 @@ class Companion:
                 r = self.o.robot
                 if not self.o.has_control():  # asking for control takes ~1 s; keep it between commands
                     self.o.ensure_control()
+                elif time.time() - getattr(self.o, "last_action_ok", 0) > 30:
+                    # at the start of a command (never in the middle of one: re-asking mid-action cancelled
+                    # a cube pick-up in testing), make sure the robot really still gives us his body
+                    self.o._reassert_control()
+                    self.o.last_action_ok = time.time()
                 self.o.ctl_last = time.time()
                 return r
             except Exception:
@@ -550,6 +556,31 @@ class Companion:
                 log("he stopped handing over control (control channel stuck): reconnecting")
                 self.mark_dead("control channel stuck")
         raise VectorOffline("Vector didn't hand over control. Try again in a moment.")
+
+    def _reassert_control(self):
+        """Found and reproduced 2026-12-11: when another program (the home keeper restarting, a test
+        script) takes his body and lets go, this connection is never told. It still reports control, and
+        every command hangs. Asking for control again fixes it (measured: hang -> 0.67 s). So at the start of
+        a command after 30 quiet seconds, ask again and wait briefly for the robot's grant."""
+        r = self._robot
+        if r is None:
+            return
+        try:
+            ev = r.conn._control_events
+            ev.granted_event.clear()
+            r.conn.request_control(timeout=3)
+            t0 = time.time()
+            while time.time() - t0 < 1.5 and not ev.granted_event.is_set():
+                time.sleep(0.03)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _granted(ev) -> bool:
+        try:
+            return ev.granted_event.is_set()
+        except Exception:  # noqa: BLE001
+            return True
 
     def has_control(self) -> bool:
         if not self.ctl_held or self._robot is None:
@@ -1090,6 +1121,34 @@ class Companion:
     def desk_changed(self):
         self.desk_objects_for = None  # re-tell his own planner where things are
 
+    # ------------------------------------------------------------ link probe
+    def _probe_loop(self):
+        """Measured 2026-12-11: after a couple of idle hours the link can go stale (status still flows,
+        every action and camera request hangs), so the first command you give fails twice before the
+        watchdog reconnects. Every 3 idle minutes, ask for one camera frame (no movement, no sound);
+        if that doesn't answer within 6 s, reconnect quietly before you ever notice."""
+        while True:
+            time.sleep(180)
+            try:
+                if self._robot is None or time.time() < self.speaking_until or self.returning:
+                    continue
+                m = getattr(getattr(self, "actions", None), "motion", None)
+                if (m and m.busy) or time.time() - self.ctl_last < 60:
+                    continue
+                if not self.has_control():
+                    continue  # (the camera needs control; without it there's nothing of ours to go stale)
+                r = self._robot
+                f = self.pool.submit(lambda: r.camera.capture_single_image())
+                try:
+                    f.result(timeout=6)
+                    self.link_probe_ok = time.time()
+                except FutTimeout:
+                    self.mark_dead("link probe: camera didn't answer; fresh connection")
+            except VectorOffline:
+                pass
+            except Exception as e:  # noqa: BLE001
+                log(f"link probe: {e.__class__.__name__}")
+
     # ------------------------------------------------------------ night mode
     def _night_loop(self):
         """Quiet hours (default 9 pm - 9 am): his own sleep sounds (snoring) play even while we hold him
@@ -1376,7 +1435,9 @@ class Companion:
             started = time.time()
             self.home_cancel = cancel = threading.Event()
             with self.control(wait=5) as r:
-                if getattr(self, "halt_at", 0) > started:
+                mo = getattr(getattr(self, "actions", None), "motion", None)
+                if getattr(self, "halt_at", 0) > started or (mo and mo.busy) or r.status.is_on_charger:
+                    self.home_tries = tries  # (a docking command or the user got there first; not a failed try)
                     return
                 m = deskmap.get()
                 if not m.anchored(r):
@@ -1629,6 +1690,11 @@ class Companion:
         if time.time() < getattr(self, "cube_retry_at", 0):
             return  # a failed Bluetooth search also slows his Wi-Fi, so don't retry on every reconnect
         time.sleep(8)
+        m = getattr(getattr(self, "actions", None), "motion", None)
+        if (m and m.busy) or S.in_quiet_hours():
+            # a Bluetooth search during a task took control away mid-pick-up (tested 2026-12-11)
+            self.cube_retry_at = time.time() + 120
+            return
         try:
             raw = self.raw
             with self.control(wait=6):
@@ -2320,6 +2386,7 @@ def main():
     threading.Thread(target=COMP._desk_loop, daemon=True).start()
     threading.Thread(target=COMP._keeper_loop, daemon=True).start()
     threading.Thread(target=COMP._night_loop, daemon=True).start()
+    threading.Thread(target=COMP._probe_loop, daemon=True).start()
     _quiet_sdk_logs()
     threading.Timer(20, _quiet_sdk_logs).start()  # again once the SDK has connected and added its loggers
     COMP.resume_focus()

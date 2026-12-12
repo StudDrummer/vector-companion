@@ -103,6 +103,10 @@ class Actions:
     def run(self, action: str) -> dict:
         a = action.strip().lower()
         from .companion import OWNER as owner
+        if S.in_quiet_hours() and a not in ("stop_moving", "go_to_charger", "be_quiet"):
+            # tested 2026-12-11: a dance still ran in night mode through this path; nothing moves at night
+            raise PermissionError("Night mode: he stays still and silent on his charger until it ends "
+                                  "(change the hours in Settings, Night mode).")
         if a == "stop_moving" and self.bj and self.bj.active and not getattr(getattr(self, "motion", None), "busy", None):
             self.bj.abandon("Okay, game over.")  # a plain "stop" during blackjack ends the game
             return {}

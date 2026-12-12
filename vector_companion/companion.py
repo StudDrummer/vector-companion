@@ -115,6 +115,26 @@ def prefs() -> dict:
     return S.load()["companion"]
 
 
+# things that move him or make sound; refused in night mode (stop, dock, reconnect stay available)
+NIGHT_BLOCKED = {"/head", "/lift", "/drive", "/anim", "/scan", "/greet_test", "/play", "/quiz", "/cube",
+                 "/announce"}
+VOLUME_NAMES = ["low", "medium-low", "medium", "medium-high", "high"]  # the SDK's levels, 0-4
+
+
+def set_robot_volume(r, level: int) -> bool:
+    """Set his master volume (SDK levels 0 = low ... 4 = high). Tested 2026-12-11: this SDK can't read
+    the volume back (no PullJdocs) and can't send MUTE (it is the protobuf default, so it never leaves
+    the Mac); LOW is the quietest level it can set. Night mode relies on holding him at normal priority
+    so his sounds don't start; the volume is the backup."""
+    from anki_vector.audio import RobotVolumeLevel
+    level = max(0, min(4, int(level)))
+    try:
+        r.audio.set_master_volume(RobotVolumeLevel(level))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def safety() -> dict:
     return S.load()["safety"]
 
@@ -351,7 +371,7 @@ class Companion:
             pass
         m = getattr(getattr(self, "actions", None), "motion", None)
         want = (safety().get("keep_still", True) and self.connected and time.time() >= self.still_paused_until
-                and (bool(safety().get("dock_lock")) or jarvis_mode() or bool(m and m.busy)))
+                and (bool(safety().get("dock_lock")) or jarvis_mode() or bool(m and m.busy) or S.in_quiet_hours()))
         if want and self.reserve is None:
             def hold():
                 from anki_vector.behavior import ReserveBehaviorControl
@@ -589,8 +609,8 @@ class Companion:
             if not self.ctl_held or time.time() - self.ctl_last < self.CONTROL_IDLE or self.mirror_on:
                 continue
             m = getattr(self.actions, "motion", None)
-            if jarvis_mode() and not (m and m.busy):
-                continue  # Jarvis mode keeps control: no "him" coming back between commands, no re-asking (faster)
+            if (jarvis_mode() or S.in_quiet_hours()) and not (m and m.busy):
+                continue  # Jarvis mode (and night mode) keeps control: no "him" coming back between commands, no re-asking (faster)
             if self.actions.bj and self.actions.bj.active and time.time() - self.ctl_last < 180:
                 continue  # keep the cards on his face while you think
             if not self.lock.acquire(blocking=False):
@@ -685,6 +705,9 @@ class Companion:
         self.ctl_last = time.time() + seconds  # keep control while it's showing
 
     def say(self, text: str):
+        if S.in_quiet_hours():
+            log(f"night mode: not speaking ({(text or '')[:60]!r})")
+            return
         if self.voice_output() == "mac" and self.voice_engine() != "robot":
             self.speak(None, text)  # the Mac speaks: no need to wait for (or even reach) the robot
             return
@@ -753,6 +776,9 @@ class Companion:
         from . import tts
         text = (text or "").strip()
         if not text:
+            return
+        if S.in_quiet_hours():
+            log(f"night mode: not speaking ({text[:60]!r})")
             return
         self.speaking_until = time.time() + 2 + len(text) / 12
         try:
@@ -846,6 +872,9 @@ class Companion:
             pass
 
     def anim(self, name: str):
+        if S.in_quiet_hours():
+            raise PermissionError("Night mode: he stays still and silent on his charger until it ends "
+                                  "(change the hours in Settings, Quiet hours).")
         trig = name if name in self.triggers else self.find_trigger(name)
         if not trig:
             raise ValueError(f"no animation matching {name!r}")
@@ -1061,6 +1090,59 @@ class Companion:
     def desk_changed(self):
         self.desk_objects_for = None  # re-tell his own planner where things are
 
+    # ------------------------------------------------------------ night mode
+    def _night_loop(self):
+        """Quiet hours (default 9 pm - 9 am): his own sleep sounds (snoring) play even while we hold him
+        still, so at night his speaker is muted on the robot itself, and the day volume comes back at the
+        end. Checked every 30 s, and again after every reconnect."""
+        while True:
+            time.sleep(30)
+            try:
+                self._night_step()
+            except Exception as e:  # noqa: BLE001
+                if str(e) != getattr(self, "_night_err", ""):
+                    log(f"night mode: {e.__class__.__name__}: {e}")
+                    self._night_err = str(e)
+
+    def _night_step(self):
+        if self._robot is None:
+            return
+        night = S.in_quiet_hours()
+        if night:
+            # Hold his body at normal priority all night: under that his own behaviors (falling asleep,
+            # snoring, wandering) can't run. Re-take it if it was lost; if he moves anyway while we hold
+            # him and nothing of ours is running, the link has gone stale: reconnect.
+            m = getattr(getattr(self, "actions", None), "motion", None)
+            busy = bool(m and m.busy) or self.returning
+            try:
+                st = self._robot.status
+                moving = bool(st.are_motors_moving or st.are_wheels_moving)
+            except Exception:  # noqa: BLE001
+                moving = False
+            if moving and not busy and self.has_control() and time.time() - self.ctl_last > 20:
+                self.mark_dead("night mode: he moved while held; fresh connection")
+                return
+            if not self.has_control() and not busy:
+                with self.control(wait=10):
+                    pass
+                log("night mode: holding him (normal priority) so his own behaviors stay off")
+        ns = S.load().get("night_state") or {}
+        day = int(ns.get("day_volume", 2))
+        day = day if 0 <= day <= 4 else 2
+        if night and not ns.get("muted"):
+            with self.control(wait=10) as r:
+                ok = set_robot_volume(r, 0)
+            if not ok:
+                raise RuntimeError("couldn't turn his volume down; trying again in 30 s")
+            S.save({"night_state": {"muted": True, "day_volume": day}})
+            log("night mode: volume to lowest")
+        elif not night and ns.get("muted"):
+            with self.control(wait=10) as r:
+                ok = set_robot_volume(r, day)
+            if ok:
+                S.save({"night_state": {"muted": False, "day_volume": day}})
+                log(f"night over: volume back to {VOLUME_NAMES[day]}")
+
     def _keeper_loop(self):
         """Every 20 s, tell the home keeper (if there is one) that this Mac is connected and in charge,
         and which mode/safety settings to enforce if we go quiet. It takes over 75 s after we stop."""
@@ -1080,6 +1162,7 @@ class Companion:
                 sf = safety()
                 body = json.dumps({"mode": "jarvis" if jarvis_mode() else "vector", "token": k.get("token", ""),
                                    "mac_connected": bool(self.connected) and time.time() >= getattr(self, "handed_over_until", 0),
+                                   "quiet_hours": S.load().get("quiet_hours"),
                                    "safety": {"dock_lock": bool(sf.get("dock_lock")),
                                               "free_roam": bool(sf.get("free_roam"))}}).encode()
                 req = urllib.request.Request(url + "/sync", data=body, method="POST",
@@ -1238,7 +1321,7 @@ class Companion:
         r = self._robot
         sf = safety()
         # Vector mode may play off the dock if you allow it; Jarvis mode never wanders, whatever the setting
-        allowed = sf.get("free_roam") and not sf["dock_lock"] and not jarvis_mode()
+        allowed = sf.get("free_roam") and not sf["dock_lock"] and not jarvis_mode() and not S.in_quiet_hours()
         if r is None or self.returning or allowed:
             return None
         st = r.status
@@ -1988,6 +2071,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
         b = self._body()
+        if u.path in NIGHT_BLOCKED and S.in_quiet_hours():
+            return self._send(423, {"ok": False, "error": "Night mode: he stays still and silent on his charger "
+                                                           "until it ends (Settings, Night mode)."})
         try:
             if u.path == "/say":
                 COMP.say(str(b.get("text", ""))[:400])
@@ -2233,6 +2319,7 @@ def main():
     threading.Thread(target=COMP._jarvis_face_loop, daemon=True).start()
     threading.Thread(target=COMP._desk_loop, daemon=True).start()
     threading.Thread(target=COMP._keeper_loop, daemon=True).start()
+    threading.Thread(target=COMP._night_loop, daemon=True).start()
     _quiet_sdk_logs()
     threading.Timer(20, _quiet_sdk_logs).start()  # again once the SDK has connected and added its loggers
     COMP.resume_focus()

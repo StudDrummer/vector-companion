@@ -29,9 +29,14 @@ class Robot:
     def disconnect(self): pass
     def get_battery_state(self): return 1
 av.Robot = Robot; av.behavior = beh; av.util = util
-sys.modules.update({"anki_vector": av, "anki_vector.behavior": beh, "anki_vector.util": util})
+msg = types.ModuleType("anki_vector.messaging"); sp = types.ModuleType("anki_vector.messaging.settings_pb2")
+sp.ROBOT_SETTINGS = 0; sp.PullJdocsRequest = lambda **k: k; msg.settings_pb2 = sp
+sys.modules.update({"anki_vector": av, "anki_vector.behavior": beh, "anki_vector.util": util,
+                    "anki_vector.messaging": msg, "anki_vector.messaging.settings_pb2": sp})
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vector_companion"))
 import keeper as K
+_real_night = K.Keeper.night
+K.Keeper.night = lambda self: False   # the policy tests below run as daytime, whatever the clock says
 
 k = K.Keeper(); k.robot = Robot(); k.serial = "x"; r = k.robot
 def check(name, cond):
@@ -131,3 +136,27 @@ k8.robot.world.charger = types.SimpleNamespace(time_since_last_seen=3.0)
 LOG.clear(); k8.step(); k8.off_since = time.time() - 9; k8.step()
 check("charger in sight: no turn", "turn" not in LOG and "dock" in LOG)
 print("ALL KEEPER TESTS PASSED (4)")
+
+# 16. night mode (9 pm - 9 am by default): held still even in Vector mode with play on, at normal priority,
+#     volume to the lowest level, day volume back in the morning
+au = types.ModuleType("anki_vector.audio")
+class _Lvl(int):
+    pass
+au.RobotVolumeLevel = lambda v: _Lvl(v)
+sys.modules["anki_vector.audio"] = au
+k9 = fresh(); k9.state = {"mode": "vector", "safety": {"dock_lock": False, "free_roam": True}, "token": "T"}
+vol = {"v": 2}
+k9.robot.audio = types.SimpleNamespace(set_master_volume=lambda lv: vol.__setitem__("v", int(lv)))
+K.Keeper.night = lambda self: True
+K.time.sleep = lambda s: None
+k9.step()
+check("night: held still even in Vector mode with play on", k9.reserve is not None)
+check("night: also holds him at normal priority", getattr(k9, "gripping", False))
+check("night: volume to lowest", vol["v"] == 0 and k9.state["night_state"] == {"muted": True, "day_volume": 2})
+K.Keeper.night = lambda self: False; k9.vol_next = 0; k9.step()
+check("morning: day volume back", vol["v"] == 2 and k9.state["night_state"]["muted"] is False)
+check("morning: normal-priority hold released", not k9.gripping)
+check("quiet hours wrap midnight", K.in_quiet_hours({"enabled": True, "start": "21:00", "end": "09:00"},
+      __import__("datetime").datetime(2026, 1, 1, 4, 0)) and not K.in_quiet_hours({"enabled": True, "start": "21:00",
+      "end": "09:00"}, __import__("datetime").datetime(2026, 1, 1, 12, 0)))
+print("ALL KEEPER TESTS PASSED (5)")

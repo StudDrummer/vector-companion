@@ -32,7 +32,8 @@ DEFAULTS: dict = {
         "terminal_failures_only": False,
         "eye_flash": True,
     },
-    "quiet_hours": {"enabled": False, "start": "22:30", "end": "07:00"},
+    "quiet_hours": {"enabled": True, "start": "21:00", "end": "09:00"},
+    "night_state": {"muted": False, "day_volume": 2},
     "mode": "",  # "jarvis" or "vector" (set from the app; empty = follow persona.style)
     # the home keeper (keeper.py on an always-on computer at home): holds him to these settings while
     # this Mac is away. url like http://jetson.local:47811; set by install_keeper.sh

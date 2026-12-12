@@ -44,7 +44,22 @@ REST = 20 * 60            # s he's held on the charger after being sent home fro
 EDGE_LIMIT = 3            # edge reactions within EDGE_WINDOW s that mean "he's struggling at an edge"
 EDGE_WINDOW = 60
 
-DEFAULTS = {"mode": "jarvis", "safety": {"dock_lock": False, "free_roam": False}, "token": ""}
+DEFAULTS = {"mode": "jarvis", "safety": {"dock_lock": False, "free_roam": False}, "token": "",
+            "quiet_hours": {"enabled": True, "start": "21:00", "end": "09:00"},
+            "night_state": {"muted": False, "day_volume": 2}}
+
+
+def in_quiet_hours(q: dict, now=None) -> bool:
+    """Same rule as the Mac's: start <= now < end, wrapping past midnight."""
+    from datetime import datetime, time as dtime
+    if not q.get("enabled"):
+        return False
+    try:
+        start, end = dtime.fromisoformat(q["start"]), dtime.fromisoformat(q["end"])
+    except (ValueError, KeyError):
+        return False
+    t = (now or datetime.now()).time()
+    return start <= t < end if start < end else (t >= start or t < end)
 
 
 def log(msg: str):
@@ -129,7 +144,10 @@ class Keeper:
         s = self.state
         sf = s.get("safety", {})
         return (s.get("mode") == "jarvis" or sf.get("dock_lock") or not sf.get("free_roam")
-                or time.time() < self.rest_until)
+                or time.time() < self.rest_until or self.night())
+
+    def night(self) -> bool:
+        return in_quiet_hours(self.state.get("quiet_hours") or DEFAULTS["quiet_hours"])
 
     # ---------------------------------------------------------------- robot
     def call(self, fn, timeout: float):
@@ -220,6 +238,50 @@ class Keeper:
         except Exception:  # noqa: BLE001
             return False
 
+    def night_grip(self, on: bool):
+        """At night also hold his body at normal priority (the hold alone let his sleep behavior, with its
+        snoring, run). Re-taken whenever it's lost; released when the Mac takes over or night ends."""
+        r = self.robot
+        if r is None:
+            return
+        has = bool(getattr(r.conn._control_events, "has_control", False))
+        if on and not has and not getattr(self, "driving", False) and time.time() >= getattr(self, "grip_next", 0):
+            self.grip_next = time.time() + 15
+            try:
+                self.call(lambda: r.conn.request_control(timeout=8), 10)
+            except Exception:  # noqa: BLE001
+                pass
+            if not getattr(self, "gripping", False):
+                log("night mode: holding him at normal priority")
+            self.gripping = True
+        elif not on and getattr(self, "gripping", False):
+            self.gripping = False
+            try:
+                self.call(lambda: r.conn.release_control(timeout=5), 8)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def night_volume(self):
+        """While the Mac is away: volume to the lowest level for the night (the SDK can't mute or read the
+        volume back; holding him at normal priority is what keeps his sleep sounds off) and back to the day
+        level in the morning. Retries at most once a minute."""
+        night = self.night()
+        ns = self.state.get("night_state") or {}
+        if night == bool(ns.get("muted")) or time.time() < getattr(self, "vol_next", 0):
+            return
+        self.vol_next = time.time() + 60
+        r = self.robot
+        day = int(ns.get("day_volume", 2))
+        day = day if 0 <= day <= 4 else 2
+        try:
+            from anki_vector.audio import RobotVolumeLevel
+            self.call(lambda: r.audio.set_master_volume(RobotVolumeLevel(0 if night else day)), 10)
+            self.state["night_state"] = {"muted": night, "day_volume": day}
+            save_state(self.state)
+            log("night mode: volume to lowest" if night else "night over: day volume back")
+        except Exception as e:  # noqa: BLE001
+            log(f"night mode volume: {e.__class__.__name__}")
+
     def go_home(self, why: str):
         """Drive back onto the charger: put the cube down, arms down, head level, then dock."""
         r = self.robot
@@ -303,10 +365,12 @@ class Keeper:
             if self.reserve is not None:
                 log("Mac is back: handing over")
                 self.release_hold()
+            self.night_grip(False)
             self.off_since = self.play_since = None
             self.edges.clear()
             self.status = "Mac in charge"
             return
+        self.night_volume()
         st = r.status
         held = st.is_picked_up or getattr(st, "is_being_held", False)
         # edge reactions (rising edges of the cliff flag)
@@ -331,6 +395,11 @@ class Keeper:
 
         if self.want_still():
             self.status = "keeping him still (Mac away)"
+            if self.night():
+                self.status = "night mode: still and silent (Mac away)"
+                self.night_grip(True)
+            else:
+                self.night_grip(False)
             if not self.state.get("token"):
                 # not paired with the Mac yet: never drive, only keep him still
                 self.status = "keeping him still (not paired with the Mac yet)"
@@ -346,6 +415,7 @@ class Keeper:
             return
 
         # Vector mode, playing allowed
+        self.night_grip(False)
         self.release_hold()
         self.status = "letting him play (Mac away)"
         struggling = len([t for t in self.edges if now - t < EDGE_WINDOW]) >= EDGE_LIMIT
@@ -433,6 +503,10 @@ class Handler(BaseHTTPRequestHandler):
             st = k.state
             if d.get("mode") in ("jarvis", "vector"):
                 st["mode"] = d["mode"]
+            if isinstance(d.get("quiet_hours"), dict):
+                q = d["quiet_hours"]
+                st["quiet_hours"] = {"enabled": bool(q.get("enabled")), "start": str(q.get("start", "21:00")),
+                                     "end": str(q.get("end", "09:00"))}
             if isinstance(d.get("safety"), dict):
                 st["safety"] = {kk: bool(v) for kk, v in d["safety"].items() if kk in ("dock_lock", "free_roam")}
             if d.get("token") and not st.get("token"):

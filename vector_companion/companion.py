@@ -332,10 +332,6 @@ class Companion:
                     self._connect()
                     self.error = None
                     log(f"connected to {self.serial}")
-                    if jarvis_mode() or S.in_quiet_hours():
-                        # take his body right away (overnight logs showed an 8-10 s gap after each
-                        # reconnect before the 2 s Jarvis loop got it back)
-                        threading.Thread(target=self._grab_now, daemon=True).start()
                     threading.Thread(target=self._connect_cube, daemon=True).start()
                 except Exception as e:  # noqa: BLE001
                     self.error = f"{e.__class__.__name__}: {e}"[:200]
@@ -386,7 +382,12 @@ class Companion:
             try:
                 self.reserve = self.call(hold, 15, "reserve_control", kill_link=False)
                 log("holding him still on the dock (no idle wandering)")
-                threading.Thread(target=self._look_up, daemon=True).start()
+                if jarvis_mode() or S.in_quiet_hours():
+                    # opening the still-hold takes his body away from our main link without telling it
+                    # (tested 2026-12-11), so take it straight back now instead of on the next loop
+                    threading.Thread(target=self._grab_now, daemon=True).start()
+                if not S.in_quiet_hours():  # no head tilt at night: nothing moves
+                    threading.Thread(target=self._look_up, daemon=True).start()
             except Exception as e:  # noqa: BLE001
                 log(f"couldn't reserve control: {e.__class__.__name__}")
         elif not want and self.reserve is not None:
@@ -480,6 +481,14 @@ class Companion:
             if isinstance(e, FutTimeout):
                 raise VectorOffline("connect timed out") from None
             raise
+        if jarvis_mode() or S.in_quiet_hours():
+            # Ask for his body the moment the link is up, before the slower setup below. Night report
+            # 2026-12-13: in the few seconds between a reconnect and taking control, his own behavior
+            # started (one animation + movement at 22:49).
+            try:
+                r.conn.request_control(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             fut2 = self.pool.submit(r.anim.load_animation_trigger_list)
             fut2.result(timeout=15)
@@ -562,10 +571,12 @@ class Companion:
         raise VectorOffline("Vector didn't hand over control. Try again in a moment.")
 
     def _grab_now(self):
+        t0 = time.time()
         for _ in range(3):
             try:
                 with self.control(wait=3):
                     pass
+                log(f"took his body at normal priority ({time.time() - t0:.1f} s)")
                 return
             except Exception:  # noqa: BLE001
                 time.sleep(1)
@@ -1192,6 +1203,13 @@ class Companion:
             if v:
                 counts[k] = counts.get(k, 0) + 1
                 log(f"night watch: {k}")
+        m = getattr(getattr(self, "actions", None), "motion", None)
+        if (flags["animating (sound/face/motion)"] or flags["motors moving"]) and not (m and m.busy) \
+                and not self.returning:
+            # he's doing something of his own while we think we hold him: our hold was taken without
+            # notice, so take it back right away
+            self._reassert_control()
+            log("night watch: re-took his body")
 
     def _night_step(self):
         if self._robot is None:

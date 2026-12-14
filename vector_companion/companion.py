@@ -559,16 +559,51 @@ class Companion:
                 return
             time.sleep(0.05)
         try:
-            held = r.status.is_picked_up or getattr(r.status, "is_being_held", False)
+            st = r.status
+            held = st.is_picked_up or getattr(st, "is_being_held", False)
+            # Night of 2026-12-13: off the charger with a low battery, his own go-home behavior (which
+            # outranks us) had his body; treating that as a stuck link meant reconnecting every 13 s for
+            # 4 minutes. When he's off the charger and busy with his own thing, wait instead.
+            his_own = (not st.is_on_charger) and (st.is_animating or st.are_wheels_moving)
         except Exception:  # noqa: BLE001
-            held = False
-        if not held:
+            held, his_own = False, False
+        if not held and not his_own:
             self.control_fails = getattr(self, "control_fails", 0) + 1
             if self.control_fails >= 2:
                 self.control_fails = 0
                 log("he stopped handing over control (control channel stuck): reconnecting")
                 self.mark_dead("control channel stuck")
         raise VectorOffline("Vector didn't hand over control. Try again in a moment.")
+
+    def _search_dock(self, r, cancel):
+        """His own charger search, the way that docked him by itself on the robot (keeper tests,
+        2026-12-11): turn around if the charger isn't in sight (he drives off it forwards, so it's behind
+        him), then search, and if that misses, turn 90 degrees and search once more."""
+        from anki_vector.util import degrees
+        try:
+            ch = r.world.charger
+            seen = ch is not None and ch.time_since_last_seen < 20
+        except Exception:  # noqa: BLE001
+            seen = False
+        if not seen and not cancel.is_set():
+            self.call(lambda: r.behavior.turn_in_place(degrees(180)), 15, "turn_in_place")
+        for attempt in (1, 2):
+            if cancel.is_set() or r.status.is_on_charger:
+                return
+            try:
+                self.call(lambda: r.behavior.drive_on_charger(), 60, "drive_on_charger")
+            except Exception:  # noqa: BLE001
+                # the search keeps running on the robot after we stop waiting: stop it, or the next
+                # command queues behind it and hangs (seen on the Jetson, 2026-12-10)
+                raw = self._robot
+                for fn in (lambda: raw.conn._cancel_active(), lambda: raw.behavior._abort_behavior()):
+                    try:
+                        self.pool.submit(fn).result(timeout=4)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if r.status.is_on_charger or attempt == 2 or cancel.is_set():
+                return
+            self.call(lambda: r.behavior.turn_in_place(degrees(90)), 15, "turn_in_place")
 
     def _grab_now(self):
         t0 = time.time()
@@ -1204,6 +1239,15 @@ class Companion:
                 counts[k] = counts.get(k, 0) + 1
                 log(f"night watch: {k}")
         m = getattr(getattr(self, "actions", None), "motion", None)
+        if flags["off the charger"] and not (m and m.busy) and not self.returning:
+            # Night of 2026-12-13 he spent 9:00-9:47 pm off the charger: two quick docking tries at
+            # 8:28 pm had failed and he was left there. At night, keep trying every 10 minutes (it's the
+            # one movement night mode allows), and let his own go-home behavior run if it starts.
+            if time.time() - getattr(self, "night_dock_at", 0) > 600:
+                self.night_dock_at = time.time()
+                self.home_tries, self.home_asked = 0, True  # (no spoken "put me on it" at night)
+                threading.Thread(target=self._return_home, daemon=True).start()
+            return
         if (flags["animating (sound/face/motion)"] or flags["motors moving"]) and not (m and m.busy) \
                 and not self.returning:
             # he's doing something of his own while we think we hold him: our hold was taken without
@@ -1500,10 +1544,13 @@ class Companion:
                         self.ensure_control()
                     d = deskmap.Driver(m, r, self.call, cancel, log, self.has_control, regain)
                     deskmap.go_home(m, d, r, self.call, log)
+                    if not cancel.is_set() and not r.status.is_on_charger:
+                        log("map route didn't get him home: using his own charger search")
+                        self._search_dock(r, cancel)
                 else:
                     deskmap.prep_dock(r, self.call, log)
                     if not cancel.is_set():
-                        self.call(lambda: r.behavior.drive_on_charger(), 120, "drive_on_charger")
+                        self._search_dock(r, cancel)
         except InterruptedError:
             log("return home stopped (stop button)")
             self.home_tries = 2  # don't start again by itself right after being told to stop

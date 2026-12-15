@@ -605,6 +605,28 @@ class Companion:
                 return
             self.call(lambda: r.behavior.turn_in_place(degrees(90)), 15, "turn_in_place")
 
+    def _on_stuck(self, raw):
+        """Wheels spinning without getting anywhere (his own behavior or one of ours): take his body
+        (that alone ends his own behaviors), stop the wheels, then try different slow moves."""
+        from . import stuck
+        c = getattr(self, "home_cancel", None)
+        if c is not None:
+            c.set()  # end a return-home trip that got him stuck
+        mo = getattr(getattr(self, "actions", None), "motion", None)
+        if mo and mo.busy:
+            mo.stop()
+        if self.has_control():
+            stuck.halt(raw, log)  # stop the wheels first, even before the task thread lets go
+        try:
+            with self.control(wait=8) as r:
+                stuck.halt(raw, log)
+                freed = stuck.recover(r, log, run=lambda fn, t: self.call(fn, t, "stuck_recovery"))
+        except Exception as e:  # noqa: BLE001
+            log(f"stuck: couldn't take control to free him ({e.__class__.__name__}); his reflex has him")
+            return
+        if not freed and not S.in_quiet_hours():
+            self.say("I'm stuck, sir. Could you help me?" if jarvis_mode() else "I'm stuck. Can you help me?")
+
     def _grab_now(self):
         t0 = time.time()
         for _ in range(3):
@@ -1135,6 +1157,11 @@ class Companion:
             r = self._robot
             cmd = self.drive_cmd
             want = (cmd["lw"], cmd["rw"]) if time.time() - cmd["at"] < 0.6 else (0.0, 0.0)
+            sw = getattr(self, "stuck_watch", None)
+            if sw is not None and (sw.recovering or time.time() - sw.last_fire < 3):
+                # stuck: the recovery owns the wheels; drop manual driving until you press again
+                self.drive_cmd = {"lw": 0.0, "rw": 0.0, "at": 0}
+                want = (0.0, 0.0)
             if r is None:
                 applied, holding = (0.0, 0.0), False
                 continue
@@ -1518,6 +1545,9 @@ class Companion:
         return not (fresh and ks.get("driving"))
 
     def _return_home(self):
+        sw = getattr(self, "stuck_watch", None)
+        if sw is not None and (sw.recovering or time.time() - sw.last_fire < 30):
+            return  # the stuck recovery has him; don't burn a docking try on top of it
         """Back to the dock along the desk map when he knows where he is (his own 'find the charger'
         drives around searching, blind to the map). Two tries, then he stays put and says so, instead of
         searching the desk over and over."""
@@ -2201,6 +2231,10 @@ class Handler(BaseHTTPRequestHandler):
                                         "cube": COMP.cube_connected, "pose": COMP.pose_now(),
                                         "mode": "jarvis" if jarvis_mode() else "vector",
                                         "keeper": getattr(COMP, "keeper_status", None),
+                                        "stuck": {"recovering": bool(getattr(getattr(COMP, "stuck_watch", None),
+                                                                              "recovering", False)),
+                                                  "last": getattr(getattr(COMP, "stuck_watch", None),
+                                                                  "last_fire", 0)},
                                         "busy": (COMP.actions.motion.busy if getattr(COMP.actions, "motion", None) else None)})
             if u.path == "/reminders":
                 return self._send(200, {"reminders": COMP.reminders.items})
@@ -2492,6 +2526,8 @@ def main():
     threading.Thread(target=COMP._keeper_loop, daemon=True).start()
     threading.Thread(target=COMP._night_loop, daemon=True).start()
     threading.Thread(target=COMP._probe_loop, daemon=True).start()
+    from . import stuck
+    COMP.stuck_watch = stuck.StuckWatch(lambda: COMP._robot, COMP._on_stuck, log)
     _quiet_sdk_logs()
     threading.Timer(20, _quiet_sdk_logs).start()  # again once the SDK has connected and added its loggers
     COMP.resume_focus()

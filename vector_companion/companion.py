@@ -620,6 +620,9 @@ class Companion:
         try:
             with self.control(wait=8) as r:
                 stuck.halt(raw, log)
+                # tested 2026-12-14: after cancelling his behavior every next command hung 8 s; asking
+                # for control again first makes the recovery moves answer normally
+                self._reassert_control()
                 freed = stuck.recover(r, log, run=lambda fn, t: self.call(fn, t, "stuck_recovery"))
         except Exception as e:  # noqa: BLE001
             log(f"stuck: couldn't take control to free him ({e.__class__.__name__}); his reflex has him")
@@ -1834,7 +1837,12 @@ class Companion:
             raw = self.raw
             with self.control(wait=6):
                 pass  # just make sure we hold control; don't block every other command during the search
-            self.cube_pool.submit(raw.world.connect_cube).result(timeout=25)
+            try:
+                self.cube_pool.submit(raw.world.connect_cube).result(timeout=25)
+            finally:
+                # tested 2026-12-14: right after a cube connection his next commands hung 8 s each
+                # (the same silent loss of control); make the next command re-ask for his body
+                self.last_action_ok = 0
             cube = raw.world.connected_light_cube
             self.cube_connected = bool(cube and cube.is_connected)
             if self.cube_connected:
@@ -2425,6 +2433,17 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/reconnect":
                 COMP.handed_over_until = 0
                 COMP.mark_dead("manual reconnect")
+            elif u.path == "/stuck_try":
+                # testing: run one recovery move (0 back off, 1 arms up + push, 2 arms up + back + turn)
+                from . import stuck
+                stuck.recover.only = int(b.get("move", 0))
+                try:
+                    COMP.last_action_ok = 0
+                    with COMP.control(wait=8) as r:
+                        freed = stuck.recover(r, log, run=lambda fn, t: COMP.call(fn, t, "stuck_recovery"))
+                finally:
+                    stuck.recover.only = None
+                return self._send(200, {"ok": True, "freed": freed})
             elif u.path == "/handover":
                 # let the home keeper look after him (e.g. before closing the laptop): disconnect now and
                 # tell the keeper at once, instead of it noticing 75 s later. /reconnect ends it early.

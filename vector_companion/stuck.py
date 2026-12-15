@@ -22,9 +22,9 @@ import math
 import threading
 import time
 
-WHEEL_FAST = 35.0     # mm/s measured at the wheels
+WHEEL_FAST = 20.0     # mm/s measured at the wheels
 STUCK_SECONDS = 1.5
-FRAME_STILL = 2.5     # mean absolute pixel change (0-255) on a small gray thumbnail
+FRAME_STILL = 6.0     # mean absolute pixel change (0-255) on a small gray thumbnail, first vs last
 TURN_STILL = 4.0      # degrees of heading change allowed in the window
 COOLDOWN = 20.0
 
@@ -79,7 +79,8 @@ class StuckWatch:
                 if st.is_picked_up or st.is_on_charger:
                     window.clear()
                     continue
-                fast = max(abs(r.left_wheel_speed_mmps), abs(r.right_wheel_speed_mmps)) > WHEEL_FAST
+                ws = max(abs(r.left_wheel_speed_mmps), abs(r.right_wheel_speed_mmps))
+                fast = ws > WHEEL_FAST
                 heading = math.degrees(r.pose.rotation.angle_z.radians)
             except Exception:  # noqa: BLE001
                 window.clear()
@@ -104,8 +105,14 @@ class StuckWatch:
             thumbs = [w[2] for w in window if w[2]]
             if len(thumbs) < 3:
                 continue
-            change = max(_diff(thumbs[i], thumbs[i + 1]) for i in range(len(thumbs) - 1))
+            # first vs last view in the window: real driving changes the view a lot over 1.5 s, while
+            # spinning on the mat only jiggles it (tested 2026-12-14: frame-to-frame jiggle hid a
+            # 12-second spin, so compare across the whole window)
+            change = _diff(thumbs[0], thumbs[-1])
             turn = abs((window[-1][3] - window[0][3] + 180) % 360 - 180)
+            if now - getattr(self, "_dbg_at", 0) > 2:
+                self._dbg_at = now
+                self.log(f"stuck watch: wheels going, view change {change:.1f}, turn {turn:.1f}")
             if change < FRAME_STILL and turn < TURN_STILL and now - self.last_fire > COOLDOWN:
                 self.last_fire = now
                 self.log(f"stuck: wheels turning but he isn't moving (view change {change:.1f}, "
@@ -174,14 +181,19 @@ def recover(r, log=print, moved=None, run=None) -> bool:
                                      lambda: r.behavior.turn_in_place(degrees(45)),
                                      lambda: r.behavior.set_lift_height(0.0)]),
     ]
-    for name, steps in tries:
+    only = getattr(recover, "only", None)
+    for i, (name, steps) in enumerate(tries):
+        if only is not None and i != only:
+            continue
         try:
             v0, h0 = pos()
         except Exception:  # noqa: BLE001
             return False
         log(f"stuck: trying '{name}'")
-        for s in steps:
-            call(s)
+        for k, step in enumerate(steps):
+            t0 = time.time()
+            call(step)
+            log(f"stuck:   step {k + 1}/{len(steps)} took {time.time() - t0:.1f} s")
         time.sleep(0.5)
         try:
             v1, h1 = pos()

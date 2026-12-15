@@ -1234,6 +1234,7 @@ class Companion:
         except Exception:  # noqa: BLE001
             return
         counts = self.__dict__.setdefault("night_counts", {})
+        self.night_samples = getattr(self, "night_samples", 0) + 1
         for k, v in flags.items():
             if v:
                 counts[k] = counts.get(k, 0) + 1
@@ -1295,9 +1296,13 @@ class Companion:
                 S.save({"night_state": {"muted": False, "day_volume": day}})
                 log(f"night over: volume back to {VOLUME_NAMES[day]}")
                 nw = getattr(self, "night_counts", None) or {}
+                n = getattr(self, "night_samples", 0)
+                if n < 60:
+                    log(f"night report: only {n} checks this night (the Mac was away, asleep or restarted), "
+                        "so it can't vouch for the whole night")
                 log("night report: " + (", ".join(f"{k} {v}x" for k, v in nw.items()) if nw
-                                         else "on the charger, no animation, no movement all night"))
-                self.night_counts = {}
+                                         else f"on the charger, no animation, no movement in {n} checks"))
+                self.night_counts, self.night_samples = {}, 0
 
     def _keeper_loop(self):
         """Every 20 s, tell the home keeper (if there is one) that this Mac is connected and in charge,

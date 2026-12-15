@@ -622,7 +622,13 @@ class Driver:
         except Exception as e:  # noqa: BLE001
             if done is None:
                 raise
-            t0 = time.time()
+            msg = str(e)
+            if "stale" in msg or "isn't connected" in msg:
+                # the link was replaced: this robot object is dead, waiting on it only wastes minutes
+                # (tested 2026-12-14: a 4-minute wait on a dead link while he sat off the charger)
+                self.log(f"deskmap: {name} lost with the link; giving up on this attempt")
+                return False
+            t0, fails = time.time(), 0
             while time.time() - t0 < timeout:
                 if self.cancel.is_set():
                     raise InterruptedError("stopped")
@@ -630,8 +636,11 @@ class Driver:
                     if done():
                         self.log(f"deskmap: {name} replied late but it happened")
                         return True
+                    fails = 0
                 except Exception:  # noqa: BLE001
-                    pass
+                    fails += 1
+                    if fails >= 15:  # 3 s of not even being able to read his status: the link is gone
+                        break
                 time.sleep(0.2)
             self.log(f"deskmap: {name} didn't happen ({e.__class__.__name__})")
             return False

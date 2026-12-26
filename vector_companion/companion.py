@@ -2432,6 +2432,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(423, {"ok": False, "error": "Night mode: he stays still and silent on his charger "
                                                            "until it ends (Settings, Night mode)."})
         try:
+            if u.path == "/heads_up":
+                # Claude is asking Rushil to approve something: a Mac notification always, and Vector
+                # says it out loud in the daytime only (night mode keeps him silent).
+                what = str(b.get("text", "Claude needs your OK on something."))[:200]
+                mac_notify("Claude needs your OK", what)
+                spoken = False
+                if not S.in_quiet_hours():
+                    threading.Thread(target=lambda: _safe(COMP.announce, "Claude needs your OK. " + what, "ai_input"),
+                                     daemon=True).start()
+                    spoken = True
+                log(f"heads-up from Claude: {what!r} (spoken={spoken})")
+                return self._send(200, {"ok": True, "spoken": spoken})
             if u.path == "/say":
                 COMP.say(str(b.get("text", ""))[:400])
             elif u.path == "/face":

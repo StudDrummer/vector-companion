@@ -41,6 +41,13 @@ def is_configured(serial: str) -> bool:
     return bool(sec) and all(sec.get(k) for k in ("cert", "ip", "name", "guid")) and Path(sec["cert"]).exists()
 
 
+def current_ip(serial: str) -> str:
+    c = configparser.ConfigParser(strict=False)
+    c.read(CONFIG)
+    sec = next((c[x] for x in c.sections() if x.lower() == serial.lower()), None)
+    return (sec.get("ip") or "") if sec else ""
+
+
 def update_ip(serial: str, ip: str) -> None:
     c = configparser.ConfigParser(strict=False)
     c.read(CONFIG)

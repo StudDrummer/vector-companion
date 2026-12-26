@@ -2417,6 +2417,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, (Companion.GUARD_DIR / os.path.basename(u.path)).read_bytes(), "image/jpeg")
             if u.path == "/sensors":
                 return self._send(200, COMP.sensors())
+            if u.path == "/battery":
+                # straight from our own link, so the app still shows him when wire-pod has an old address
+                if not COMP.connected or COMP._robot is None:
+                    return self._send(503, {"error": "not connected"})
+                rb = COMP._robot
+                b = COMP.call(lambda: rb.get_battery_state(), 5, "battery_state")
+                ip = ""
+                try:
+                    from . import sdk_setup
+                    ip = sdk_setup.current_ip(COMP.serial) or ""
+                except Exception:  # noqa: BLE001
+                    pass
+                return self._send(200, {"battery_level": int(b.battery_level), "battery_volts": float(b.battery_volts),
+                                        "is_charging": bool(b.is_charging),
+                                        "is_on_charger_platform": bool(b.is_on_charger_platform), "ip": ip})
             if u.path == "/deskmap":
                 from . import deskmap
                 return self._send(200, deskmap.get().view(COMP._robot if COMP.connected else None))

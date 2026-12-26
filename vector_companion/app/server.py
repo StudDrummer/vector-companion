@@ -187,6 +187,18 @@ def status() -> dict:
             out["battery"] = _json_or_text(ROBOT.wp("get_battery"))
         except Exception as e:  # noqa: BLE001
             out["battery_error"] = str(e)
+    bad = not isinstance(out.get("battery"), dict) or "battery_level" not in out.get("battery", {})
+    if bad and comp and comp.get("connected"):
+        # wire-pod can keep an old address after the router gives Vector a new one (2026-12-22); the
+        # companion finds him by name, so ask it instead of showing him as offline
+        try:
+            cb = json.loads(_get(f"http://127.0.0.1:{cc.PORT}/battery", 6))
+            out["battery"] = cb
+            out["robot"] = dict(out["robot"] or {"esn": comp.get("serial", "")}, ip_address=cb.get("ip") or "")
+            out["robot_via"] = "companion"
+            out.pop("battery_error", None)
+        except Exception as e:  # noqa: BLE001
+            out["battery_error"] = f"{out.get('battery_error', '')} / companion: {e}"
     return out
 
 

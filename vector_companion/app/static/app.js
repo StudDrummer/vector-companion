@@ -317,6 +317,15 @@ function setLift(v) { poseTouchedAt = Date.now(); v = Math.max(0, Math.min(100, 
 $("#head").addEventListener("input", e => setHead(e.target.value));
 $("#lift").addEventListener("input", e => setLift(e.target.value));
 $("#stop-all").addEventListener("click", () => { stopDrive(true); toast("Stopped"); });
+let teaching = false;
+$("#teach").addEventListener("click", async () => {
+  const r = await tryApi("/api/deskmap", { op: teaching ? "teach_stop" : "teach_start" });
+  if (!r || r.ok === false) return;
+  teaching = !teaching;
+  $("#teach").textContent = teaching ? "Done teaching" : "Teach the desk";
+  toast(teaching ? "Teaching: drive him around, raise his arms where he needs them" :
+        `Saved: ${r.arms_cells || 0} arms-up spots on the map`);
+});
 $("#mirror").addEventListener("change", e => wp("mirror_mode", { enable: e.target.checked ? "true" : "false" }, e.target.checked ? "Camera on his face" : "Face back to normal"));
 
 // keyboard

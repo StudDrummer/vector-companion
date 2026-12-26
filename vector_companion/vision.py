@@ -80,7 +80,7 @@ def pick_backend() -> tuple[str, str, str, str]:
     brain_model = env.get("BRAIN_MODEL", "")
     url_now = env.get("OPENAI_COMPAT_URL", "")
     if env.get("ANTHROPIC_API_KEY"):
-        m = env.get("VISION_MODEL") or "claude-sonnet-5-5"
+        m = env.get("VISION_MODEL") or "claude-opus-5-6"
         return "anthropic", m, "https://api.anthropic.com/v1", env["ANTHROPIC_API_KEY"]
     for prov, url, keyname, want, fallback in (
             ("chatgpt", "https://api.openai.com/v1", "OPENAI_API_KEY_SAVED", "gpt-5", "gpt-5.5"),
@@ -117,13 +117,19 @@ def ask(jpeg: bytes, mode: str = "explain", question: str = "") -> dict:
     backend, model, url, key = pick_backend()
     t0 = time.time()
     if backend == "anthropic":
+        from .brain import claude_effort
         r = _post("https://api.anthropic.com/v1/messages", {
-            "model": model, "max_tokens": 2500,
+            "model": model, "max_tokens": 16000,  # thinking counts toward this too
+            **claude_effort(model, "medium"),
             "messages": [{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
                 {"type": "text", "text": prompt}]}]},
-            {"x-api-key": key, "anthropic-version": "2023-06-01"})
+            {"x-api-key": key, "anthropic-version": "2023-06-01"}, 300)
         out = "".join(c.get("text", "") for c in r.get("content", []))
+        if r.get("stop_reason") == "refusal":
+            out = "SAY: Claude's safety check stopped that answer.\n\nAn automated safety check stopped this answer."
+        elif not out.strip():
+            out = "SAY: I looked, but Claude didn't give me an answer. Try again.\n\nNo answer came back."
     elif backend == "openai":
         tok = "max_completion_tokens" if "openai.com" in url else "max_tokens"
         r = _post(url.rstrip("/") + "/chat/completions", {

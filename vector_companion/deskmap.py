@@ -67,6 +67,7 @@ class Map:
     def clear_layers(self):
         self.floor = bytearray(N * N)
         self.obst = bytearray(N * N)
+        self.arms = set()   # cells where his arms must be up (taught: the desk mat's edge)
 
     def load(self):
         try:
@@ -79,6 +80,7 @@ class Map:
             self.scanned_at = d.get("scanned_at", 0)
             self.drift_mm = d.get("drift_mm")
             self.charger_offset = d.get("charger_offset")
+            self.arms = {tuple(c) for c in d.get("arms", [])}
         except Exception:  # noqa: BLE001  (no map yet)
             pass
 
@@ -86,7 +88,8 @@ class Map:
         with self.lock:
             d = {"cell": CELL, "n": N, "floor": base64.b64encode(bytes(self.floor)).decode(),
                  "obst": base64.b64encode(bytes(self.obst)).decode(), "zones": self.zones,
-                 "scanned_at": self.scanned_at, "drift_mm": self.drift_mm, "charger_offset": self.charger_offset}
+                 "scanned_at": self.scanned_at, "drift_mm": self.drift_mm, "charger_offset": self.charger_offset,
+                 "arms": sorted(self.arms)}
             FILE.parent.mkdir(parents=True, exist_ok=True)
             tmp = FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(d))
@@ -207,6 +210,28 @@ class Map:
             c = self.cell(x, y)
             if c:  # he's sitting on it: nothing solid there
                 self._obst(c[1] * N + c[0], -12)
+
+    def mark_arms(self, x, y, rad=30):
+        """Taught by Rushil: here his arms have to be up (the desk mat's lip)."""
+        with self.lock:
+            for dx in range(-rad, rad + 1, CELL // 2):
+                for dy in range(-rad, rad + 1, CELL // 2):
+                    if dx * dx + dy * dy <= rad * rad:
+                        c = self.cell(x + dx, y + dy)
+                        if c and c not in self.arms:
+                            self.arms.add(c)
+                            self.dirty = True
+
+    def arms_needed(self, x, y, th, ahead=50) -> bool:
+        """Is he on, or (driving forward) about to reach, a spot where his arms must be up?"""
+        with self.lock:
+            if not self.arms:
+                return False
+            for d in (0, ahead / 2, ahead):
+                c = self.cell(x + d * math.cos(th), y + d * math.sin(th))
+                if c and c in self.arms:
+                    return True
+            return False
 
     def mark_path(self, x0, y0, x1, y1):
         n = max(1, int(math.hypot(x1 - x0, y1 - y0) / (CELL / 2)))
@@ -559,7 +584,8 @@ class Map:
             return {"cell": CELL, "x0": (i0 - HALF) * CELL, "y0": (j0 - HALF) * CELL, "w": W, "h": H,
                     "cells": base64.b64encode(bytes(cells)).decode(), "zones": self.zones, "dock": DOCK_ZONE,
                     "pose": [round(pose[0]), round(pose[1]), round(math.degrees(pose[2]))] if pose else None,
-                    "anchored": bool(pose), "progress": self.progress, **self.summary()}
+                    "anchored": bool(pose), "progress": self.progress,
+                    "arms": [[(i - HALF) * CELL, (j - HALF) * CELL] for i, j in sorted(self.arms)], **self.summary()}
 
 
 # ---------------------------------------------------------------- driving on the map
@@ -663,7 +689,22 @@ class Driver:
         does (one start + one stop command instead of a round trip per few centimetres). Ends: ok / edge /
         blocked / stuck / reflex."""
         r = self.r
-        x0, y0, _ = self.pose()
+        x0, y0, th0 = self.pose()
+        # taught spots (the desk mat's edge): arms up before driving over them, down again after
+        try:
+            up = r.lift_height_mm > 55
+            need = self.m.arms_needed(x0, y0, th0, ahead=max(50, min(mm, 120)))
+            if need and not up:
+                self.log("deskmap: taught spot ahead (mat edge): arms up")
+                self.lift(1.0)
+                self.arms_raised = True
+            elif not need and up and getattr(self, "arms_raised", False):
+                self.lift(0.0)
+                self.arms_raised = False
+        except (Lost, InterruptedError):
+            raise
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.call(lambda: r.motors.set_wheel_motors(speed, speed), 4, "set_wheel_motors")
         except Exception:  # noqa: BLE001

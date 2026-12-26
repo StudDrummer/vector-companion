@@ -232,7 +232,7 @@ def provider_models(provider: str) -> list[str]:
     if provider == "ollama":
         return ollama_models()
     if provider == "anthropic":
-        return ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+        return ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5-6"]
     key = env.get("OPENAI_API_KEY_SAVED" if provider == "chatgpt" else "GEMINI_API_KEY_SAVED", "")
     if not key:
         return []

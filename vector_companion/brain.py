@@ -61,8 +61,7 @@ STYLES = {
     "vector": "",
     "jarvis": ("Personality: you are a JARVIS-style AI: a calm, impeccably polite British butler with a dry, "
                "understated wit, who is also quick, practical and upbeat. Address the user as 'sir'. "
-               "Lead with the answer, keep it brief, and when it helps, proactively offer the obvious next step "
-               "(a focus timer, a reminder, checking his homework). Don't claim to be from a movie, and never correct "
+               "Lead with the answer and keep it brief. Don't claim to be from a movie, and never correct "
                "him for calling you Jarvis."),
 }
 
@@ -604,14 +603,21 @@ def _stream_openai(base: str, key: str, messages):
                 yield delta
 
 
+def claude_effort(model: str, level: str) -> dict:
+    """Claude 5 models think before answering; effort sets how much. Older models reject the setting."""
+    return {"output_config": {"effort": level}} if re.match(r"claude-[a-z]+-5", model) else {}
+
+
 def _stream_anthropic(messages):
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
     convo = [{"role": m["role"], "content": m["content"]} for m in messages
              if m["role"] in ("user", "assistant") and m.get("content")]
     while convo and convo[0]["role"] != "user":
         convo.pop(0)
-    body = json.dumps({"model": _model(), "max_tokens": 400, "system": system,
-                       "messages": convo, "stream": True}).encode()
+    model = _model()
+    # Thinking counts toward max_tokens, so 400 could leave no room to answer. The persona keeps replies short.
+    body = json.dumps({"model": model, "max_tokens": 4000, "system": system,
+                       "messages": convo, "stream": True, **claude_effort(model, "low")}).encode()
     req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, headers={
         "Content-Type": "application/json", "x-api-key": ANTHROPIC_KEY,
         "anthropic-version": "2023-06-01"})

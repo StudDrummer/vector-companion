@@ -90,7 +90,15 @@ def ensure_config(wirepod: str = "http://127.0.0.1:8080") -> str:
     bot = bots[0]
     serial, ip = bot["esn"], bot["ip_address"]
     if is_configured(serial):
-        update_ip(serial, ip)  # Vector's IP can change after a router restart
+        # Vector's IP can change after a router restart. wire-pod's record can be the stale one, though
+        # (Christmas 2026 it still said .131 after he moved to .130), so only take its address if he
+        # actually answers there; otherwise keep ours (the companion finds him by name when needed).
+        import socket
+        try:
+            with socket.create_connection((ip, 443), timeout=1.5):
+                update_ip(serial, ip)
+        except OSError:
+            pass
         return serial
     cert = fetch_cert(wirepod, serial, ip)
     name = cert_name(cert)

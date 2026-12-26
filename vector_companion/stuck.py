@@ -137,7 +137,7 @@ def halt(r, log=print):
             pass
 
 
-def recover(r, log=print, moved=None, run=None) -> bool:
+def recover(r, log=print, moved=None, run=None, arms_first=False) -> bool:
     """Try different, slow moves until one frees him. `moved()` says whether he got loose (default: the
     camera view changed clearly, or his gyro heading turned more than 10 degrees). True if freed."""
     from anki_vector.util import degrees, distance_mm, speed_mmps
@@ -181,6 +181,8 @@ def recover(r, log=print, moved=None, run=None) -> bool:
                                      lambda: r.behavior.turn_in_place(degrees(45)),
                                      lambda: r.behavior.set_lift_height(0.0)]),
     ]
+    if arms_first:  # on a taught arms-up spot (the mat's edge): the climb is the right first move
+        tries = [tries[1], tries[0], tries[2]]
     only = getattr(recover, "only", None)
     for i, (name, steps) in enumerate(tries):
         if only is not None and i != only:

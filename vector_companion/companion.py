@@ -91,6 +91,39 @@ def vector_ip(serial: str) -> str | None:
     return None
 
 
+def rediscover_ip(serial: str, old_ip: str) -> str | None:
+    """Christmas 2026: his router gave him a new address (192.168.12.131 -> .130). The Mac and the home
+    keeper both kept knocking on the old one for four days, nobody was in charge of him, and his own
+    personality drove him around and across the desk. He announces his name on the network
+    (Vector-XXXX.local), so look that up, check he answers there, and fix the SDK config.
+    Throttled to once a minute."""
+    import configparser
+    import socket
+    from .sdk_setup import CONFIG
+    now = time.time()
+    if now - getattr(rediscover_ip, "last", 0) < 60:
+        return None
+    rediscover_ip.last = now
+    try:
+        c = configparser.ConfigParser(strict=False)
+        c.read(CONFIG)
+        sec = next(x for x in c.sections() if x.lower() == (serial or "").lower())
+        name = c[sec].get("name")
+        if not name:
+            return None
+        ip = socket.gethostbyname(f"{name}.local")
+        if not ip or ip == old_ip or not port_open(ip, 443, 2.5):
+            return None
+        c[sec]["ip"] = ip
+        tmp = CONFIG.with_name(CONFIG.name + ".tmp")
+        with open(tmp, "w") as f:
+            c.write(f)
+        tmp.replace(CONFIG)
+        return ip
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def port_open(host: str, port: int, timeout: float) -> bool:
     import socket
     try:
@@ -466,6 +499,11 @@ class Companion:
         self.serial = ensure_config(WIREPOD)
         ip = vector_ip(self.serial)
         if ip and not port_open(ip, 443, 2.5):
+            new_ip = rediscover_ip(self.serial, ip)
+            if new_ip:
+                log(f"Vector's address changed: {ip} -> {new_ip} (found by name); config updated")
+                ip = new_ip
+        if ip and not port_open(ip, 443, 2.5):
             # He's off, asleep, or this Mac is on another network (at school). A full SDK connect attempt here
             # leaks a few sockets each time; every 5 s for a whole school day that forced restarts every ~2 h.
             raise VectorOffline(f"Vector isn't reachable at {ip} (is this Mac on the same Wi-Fi?)")
@@ -623,12 +661,95 @@ class Companion:
                 # tested 2026-12-14: after cancelling his behavior every next command hung 8 s; asking
                 # for control again first makes the recovery moves answer normally
                 self._reassert_control()
-                freed = stuck.recover(r, log, run=lambda fn, t: self.call(fn, t, "stuck_recovery"))
+                try:
+                    from . import deskmap
+                    p = deskmap.get().where(raw)
+                    arms_first = bool(p and deskmap.get().arms_needed(*p))
+                except Exception:  # noqa: BLE001
+                    arms_first = False
+                freed = stuck.recover(r, log, run=lambda fn, t: self.call(fn, t, "stuck_recovery"),
+                                      arms_first=arms_first)
         except Exception as e:  # noqa: BLE001
             log(f"stuck: couldn't take control to free him ({e.__class__.__name__}); his reflex has him")
             return
         if not freed and not S.in_quiet_hours():
             self.say("I'm stuck, sir. Could you help me?" if jarvis_mode() else "I'm stuck. Can you help me?")
+
+    # ------------------------------------------------------------ teach mode
+    def teach(self, on: bool) -> dict:
+        """You drive him around the desk from the app (and raise his arms where he needs them). Every
+        spot he drives over is marked as safe floor; every spot where his arms are up is marked as an
+        'arms up' spot (the desk mat's edge), which map driving then always does with arms up. Start on
+        the charger, so his position is measured from it."""
+        from . import deskmap
+        m = deskmap.get()
+        if not on:
+            self.teaching = False
+            self._teach_restore_lock()
+            m.save()
+            n = len(m.arms)
+            log(f"teach: done ({n} arms-up cells on the map)")
+            return {"ok": True, "arms_cells": n}
+        r = self._robot
+        if r is None:
+            raise VectorOffline("Vector isn't connected")
+        if not r.status.is_on_charger or m.where(r) is None:
+            raise RuntimeError("Put him on his charger first, so his position is measured from it.")
+        self.teaching = True
+        # the app's drive controls refuse to move him while dock lock is on: lift it for the lesson only
+        # (remembered in settings, so even a restart mid-lesson puts it back)
+        sf = S.load()["safety"]
+        if sf.get("dock_lock"):
+            S.save({"safety": {"dock_lock": False}, "teach_restore_lock": True})
+        log("teach: started (drive him with the app; raise his arms wherever he needs them)")
+        threading.Thread(target=self._teach_loop, daemon=True).start()
+        return {"ok": True}
+
+    def _teach_restore_lock(self):
+        if S.load().get("teach_restore_lock"):
+            S.save({"safety": {"dock_lock": True}, "teach_restore_lock": False})
+            log("teach: dock lock back on")
+
+    def _teach_loop(self):
+        from . import deskmap
+        m = deskmap.get()
+        last, marked, arms_logged = None, 0, False
+        started = time.time()
+        while getattr(self, "teaching", False):
+            time.sleep(0.2)
+            r = self._robot
+            if r is None:
+                continue
+            try:
+                if r.status.is_picked_up:
+                    self.teaching = False
+                    self._teach_restore_lock()
+                    log("teach: he was picked up, so his position is lost: stopped. Put him on the charger and start again.")
+                    m.save()
+                    return
+                p = m.where(r)
+                lift = r.lift_height_mm
+            except Exception:  # noqa: BLE001
+                continue
+            if p is None:
+                continue
+            x, y, th = p
+            if last is not None:
+                m.mark_path(last[0], last[1], x, y)
+            last = (x, y)
+            if lift > 55:
+                m.mark_arms(x, y)
+                marked += 1
+                if not arms_logged:
+                    log(f"teach: arms up at ({x:.0f}, {y:.0f}) mm from the dock: marking an arms-up spot")
+                    arms_logged = True
+            else:
+                arms_logged = False
+            if time.time() - started > 1800:
+                self.teaching = False
+                self._teach_restore_lock()
+                log("teach: stopped after 30 minutes")
+        m.save()
 
     def _grab_now(self):
         t0 = time.time()
@@ -1146,7 +1267,7 @@ class Companion:
 
     # ------------------------------------------------------------ driving (safe)
     def drive(self, lw: float, rw: float):
-        if safety()["dock_lock"] and (lw or rw):
+        if safety()["dock_lock"] and (lw or rw) and not getattr(self, "teaching", False):
             raise PermissionError("The dock lock is on: driving is off until his new battery is in.")
         self.drive_cmd = {"lw": max(-220.0, min(220.0, float(lw))), "rw": max(-220.0, min(220.0, float(rw))),
                           "at": time.time()}
@@ -1340,6 +1461,27 @@ class Companion:
         while True:
             time.sleep(20)
             self.keeper_sync_now()
+            self._lost_alarm()
+
+    def _lost_alarm(self):
+        """Christmas 2026: for four days neither this Mac nor the home keeper could reach him (his address
+        had changed) and nothing told anyone; he ran on his own and wrecked the desk. If the keeper, which
+        never leaves home, can't reach him for 10 minutes while we can't either, say so loudly, hourly."""
+        ks = getattr(self, "keeper_status", None) or {}
+        st = str(ks.get("status") or "")
+        home_lost = bool(ks.get("ok")) and ("not reachable" in st or "connect failed" in st)
+        if self.connected or not home_lost:
+            self._lost_since = None
+            return
+        now = time.time()
+        self._lost_since = getattr(self, "_lost_since", None) or now
+        if now - self._lost_since > 600 and now - getattr(self, "_lost_alarm_at", 0) > 3600:
+            self._lost_alarm_at = now
+            mins = int((now - self._lost_since) / 60)
+            log(f"ALARM: nobody can reach Vector for {mins} min (keeper: {ks.get('status')}); he is on his own")
+            mac_notify("Vector is on his own",
+                       f"Neither this Mac nor the home keeper can reach him ({mins} min). He may leave the "
+                       "charger. Check he's on and on Wi-Fi, or switch him off.")
 
     def keeper_sync_now(self):
         import urllib.request
@@ -1548,6 +1690,8 @@ class Companion:
         return not (fresh and ks.get("driving"))
 
     def _return_home(self):
+        if getattr(self, "teaching", False):
+            return  # you're walking him around the desk: he's off the charger on purpose
         sw = getattr(self, "stuck_watch", None)
         if sw is not None and (sw.recovering or time.time() - sw.last_fire < 30):
             return  # the stuck recovery has him; don't burn a docking try on top of it
@@ -2320,6 +2464,8 @@ class Handler(BaseHTTPRequestHandler):
                     z = m.add_zone(b.get("zone") or {})
                     COMP.desk_changed()
                     return self._send(200, {"ok": True, "zone": z})
+                if op in ("teach_start", "teach_stop"):
+                    return self._send(200, COMP.teach(op == "teach_start"))
                 if op == "zone_delete":
                     m.remove_zone(str(b.get("id")))
                 elif op == "present_name":
@@ -2545,8 +2691,10 @@ def main():
     threading.Thread(target=COMP._keeper_loop, daemon=True).start()
     threading.Thread(target=COMP._night_loop, daemon=True).start()
     threading.Thread(target=COMP._probe_loop, daemon=True).start()
+    COMP._teach_restore_lock()  # (a lesson cut short by a restart)
     from . import stuck
-    COMP.stuck_watch = stuck.StuckWatch(lambda: COMP._robot, COMP._on_stuck, log)
+    COMP.stuck_watch = stuck.StuckWatch(lambda: COMP._robot, COMP._on_stuck, log,
+                                        active=lambda: not getattr(COMP, "teaching", False))
     _quiet_sdk_logs()
     threading.Timer(20, _quiet_sdk_logs).start()  # again once the SDK has connected and added its loggers
     COMP.resume_focus()

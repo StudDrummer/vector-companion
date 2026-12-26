@@ -90,6 +90,32 @@ def save_state(d: dict):
     tmp.replace(STATE)
 
 
+def rediscover_ip(serial, old_ip):
+    """Christmas 2026: his router gave him a new address and both the Mac and this keeper kept knocking on
+    the old one for four days, so nobody was in charge of him. He announces his name on the network
+    (Vector-XXXX.local): look it up, check he answers, and fix the SDK config. At most once a minute."""
+    now = time.time()
+    if now - getattr(rediscover_ip, "last", 0) < 60:
+        return None
+    rediscover_ip.last = now
+    try:
+        c = configparser.ConfigParser(strict=False)
+        c.read(SDK_CONFIG)
+        sec = next(x for x in c.sections() if x.lower() == (serial or "").lower())
+        name = c[sec].get("name")
+        ip = socket.gethostbyname(f"{name}.local") if name else None
+        if not ip or ip == old_ip or not port_open(ip, 443):
+            return None
+        c[sec]["ip"] = ip
+        tmp = SDK_CONFIG.with_name(SDK_CONFIG.name + ".tmp")
+        with open(tmp, "w") as f:
+            c.write(f)
+        os.replace(tmp, SDK_CONFIG)
+        return ip
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def robot_config() -> tuple[str | None, str | None]:
     """(serial, ip) of the first robot in the SDK config."""
     c = configparser.ConfigParser(strict=False)
@@ -163,8 +189,12 @@ class Keeper:
             self.status = f"no robot in {SDK_CONFIG} (copy ~/.anki_vector from the Mac)"
             return False
         if not port_open(ip, 443):
-            self.status = f"Vector not reachable at {ip}"
-            return False
+            new_ip = rediscover_ip(serial, ip)
+            if not new_ip:
+                self.status = f"Vector not reachable at {ip}"
+                return False
+            log(f"Vector's address changed: {ip} -> {new_ip} (found by name); config updated")
+            ip = new_ip
         import anki_vector
         r = anki_vector.Robot(serial, behavior_control_level=None, cache_animation_lists=False)
         try:

@@ -1407,6 +1407,23 @@ class Companion:
             self._reassert_control()
             log("night watch: re-took his body")
 
+    def _settle_head_for_night(self):
+        """Just before night mode starts, lower his head to where it rests when he's idle on the charger.
+        If the hold is ever lost at night (a restart, a reconnect), his own firmware drops his head to
+        that rest position, which is a visible move; settling it before 9 pm means nothing changes then.
+        Seen 2026-12-25: a companion restart at 22:55 dropped his head from 32 to -2 degrees."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        if getattr(self, "head_settled_on", "") == today:
+            return
+        self.head_settled_on = today
+        try:
+            from anki_vector.util import degrees
+            with self.control(wait=8) as r:
+                r.behavior.set_head_angle(degrees(-2))
+            log("before night mode: head lowered to its resting angle so nothing moves overnight")
+        except Exception as e:  # noqa: BLE001
+            log(f"couldn't lower his head before night mode: {e.__class__.__name__}")
+
     def _night_step(self):
         if self._robot is None:
             return
@@ -1430,6 +1447,8 @@ class Companion:
                 with self.control(wait=10):
                     pass
                 log("night mode: holding him (normal priority) so his own behaviors stay off")
+        if not night and S.in_quiet_hours(now=datetime.now() + timedelta(minutes=3)):
+            self._settle_head_for_night()
         ns = S.load().get("night_state") or {}
         day = int(ns.get("day_volume", 2))
         day = day if 0 <= day <= 4 else 2

@@ -2417,6 +2417,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, (Companion.GUARD_DIR / os.path.basename(u.path)).read_bytes(), "image/jpeg")
             if u.path == "/sensors":
                 return self._send(200, COMP.sensors())
+            if u.path in ("/enrolled_faces", "/robot_photos", "/robot_photo"):
+                # straight from our own link, for when wire-pod can't reach him (stale address, or macOS
+                # blocking WirePod from the local network): the app falls back to these
+                if not COMP.connected or COMP._robot is None:
+                    return self._send(503, {"error": "not connected"})
+                rb = COMP._robot
+                if u.path == "/enrolled_faces":
+                    res = COMP.call(lambda: rb.faces.request_enrolled_names(), 8, "enrolled_names")
+                    return self._send(200, [{"face_id": int(f.face_id), "name": f.name} for f in res.faces])
+                if u.path == "/robot_photos":
+                    res = COMP.call(lambda: rb.photos.load_photo_info(), 8, "photo_info")
+                    return self._send(200, [int(p.photo_id) for p in res.photo_infos])
+                q = urllib.parse.parse_qs(u.query)
+                pid = int((q.get("id") or ["0"])[0])
+                thumb = (q.get("thumb") or [""])[0] not in ("", "0")
+                fn = (lambda: rb.photos.get_thumbnail(pid)) if thumb else (lambda: rb.photos.get_photo(pid))
+                res = COMP.call(fn, 15, "photo")
+                return self._send(200, bytes(res.image), "image/jpeg")
             if u.path == "/battery":
                 # straight from our own link, so the app still shows him when wire-pod has an old address
                 if not COMP.connected or COMP._robot is None:

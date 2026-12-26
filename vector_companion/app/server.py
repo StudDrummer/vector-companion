@@ -503,12 +503,26 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stats":
                 return self._json(_json_or_text(ROBOT.wp("get_robot_stats", method="GET")))
             if path == "/api/faces":
-                return self._json(_json_or_text(ROBOT.wp("get_faces", method="GET")))
+                try:
+                    faces = _json_or_text(ROBOT.wp("get_faces", method="GET"))
+                except Exception:  # noqa: BLE001
+                    faces = None
+                if not isinstance(faces, list):  # wire-pod can't reach him: ask the companion
+                    try:
+                        faces = json.loads(_get(f"http://127.0.0.1:{cc.PORT}/enrolled_faces", 10))
+                    except Exception:  # noqa: BLE001
+                        pass
+                return self._json(faces if faces is not None else [])
             if path == "/api/photos":
                 try:
                     robot = _json_or_text(ROBOT.wp("get_image_ids", method="GET")) or []
                 except Exception:  # noqa: BLE001
                     robot = []
+                if not isinstance(robot, list):
+                    try:
+                        robot = json.loads(_get(f"http://127.0.0.1:{cc.PORT}/robot_photos", 10))
+                    except Exception:  # noqa: BLE001
+                        robot = []
                 return self._json({"mac": mac_photos(), "robot": robot if isinstance(robot, list) else []})
             if path.startswith("/api/mac_photo/"):
                 f = _mac_photo_path(urllib.parse.unquote(path[len("/api/mac_photo/"):]))
@@ -518,7 +532,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/photo":
                 action = "get_image_thumb" if q.get("thumb") else "get_image"
                 url = f"{WIREPOD}/api-sdk/{action}?serial={ROBOT.v.serial}&id={urllib.parse.quote(q.get('id', ''))}"
-                data = _get(url, 15)
+                try:
+                    data = _get(url, 15)
+                except Exception:  # noqa: BLE001
+                    data = b""
+                if not data.startswith(b"\xff\xd8"):  # not a JPEG: wire-pod couldn't reach him
+                    thumb = "1" if q.get("thumb") else "0"
+                    data = _get(f"http://127.0.0.1:{cc.PORT}/robot_photo?id={urllib.parse.quote(q.get('id', ''))}"
+                                f"&thumb={thumb}", 20)
                 return self._send(200, data, "image/jpeg")
             if path == "/api/camera_url":
                 return self._json({"url": "/api/cam?x=1"})

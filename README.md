@@ -198,6 +198,10 @@ open in the Claude app, never sent, so you can edit it first. It types once you'
 in System Settings > Privacy & Security > System & App Protection Override (before 27.3: Accessibility). Without that
 it copies the text and brings Claude to the front, and you press Command-V.
 
+**Shortcuts:** press, wait for the chime, then talk (no name needed). They work even with the microphone off: it opens
+for that one request. Control-Option-C drafts a message to Claude, Control-Option-V asks Jarvis, and Control-Option-J
+turns always-on listening on or off.
+
 **JARVIS voice:** with the JARVIS personality (or Voice set to JARVIS), he speaks with a Mac voice
 (Daniel, British, by default) streamed through his own speaker. Falls back to his robot voice automatically.
 

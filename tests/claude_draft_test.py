@@ -24,7 +24,7 @@ for t in ("Claude is really good", "Claude's logo is orange", "I asked Claude ab
 # the whole loop: sentences arrive, the right thing happens
 class Stop(Exception): pass
 LOUD, QUIET = np.full(E.FRAME, 3000, np.int16), np.zeros(E.FRAME, np.int16)
-def session(says, **prefs):
+def session(says, press=None, **prefs):
     """says: what each burst of speech transcribes to. Returns (drafts, jarvis commands)."""
     e = E.Ears(robot=False)
     drafts, jarvis, said = [], [], list(says)
@@ -44,8 +44,9 @@ def session(says, **prefs):
     e.transcribe = lambda fr, raw=False: said.pop(0)
     seg = lambda t: type("X", (), {"text": t})()
     e._quick = lambda: type("Q", (), {"transcribe": lambda s, a, **k: ([seg(said[0])], None)})()
-    def conv(fr, first=False, text=None, quiet_fail=False): jarvis.append(text)
+    def conv(fr, first=False, text=None, quiet_fail=False): jarvis.append(text or (fr and e.transcribe(fr)))
     e.conversation = conv
+    if press: E.LISTEN_NOW.parent.mkdir(parents=True, exist_ok=True); E.LISTEN_NOW.write_text(press); os.utime(E.LISTEN_NOW, (999, 999))
     old, mac.draft_to_claude = mac.draft_to_claude, lambda t: drafts.append(t) or "ok"
     quick = e.heard_name
     def heard(fr):
@@ -66,6 +67,14 @@ check("talking about Claude does nothing", session(["Claude is really good at th
 check("Jarvis still works", session(["Jarvis, what time is it?"]) == ([], ["what time is it?"]))
 check("Jarvis named inside a Claude message", session(["Claude, make Jarvis funnier."]) == (["Make Jarvis funnier."], []))
 check("switched off", session(["Claude, fix the icon."], claude=False) == ([], []))
+
+# keyboard shortcuts: no name needed
+check("Claude shortcut", session(["fix the icon.", "And test it."], press="claude") == (["Fix the icon. And test it."], []))
+check("Claude shortcut, name said anyway", session(["Claude, fix the icon."], press="claude") == (["Fix the icon."], []))
+check("Claude shortcut, nothing said", session([], press="claude") == ([], []))
+check("Jarvis shortcut", session(["what time is it?"], press="jarvis") == ([], ["what time is it?"]))
+E.LISTEN_NOW.write_text("claude"); os.utime(E.LISTEN_NOW, (1, 1))
+check("an old press is ignored", E.Ears.shortcut() is None and not E.LISTEN_NOW.exists())
 
 # the Mac side: one line, and a copy to paste yourself when macOS won't let us
 from vector_companion import claude_app

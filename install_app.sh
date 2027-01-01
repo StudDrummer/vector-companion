@@ -163,10 +163,7 @@ codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 
 echo "==> Creating /Applications/Vector Ears.app (the 'Hey Jarvis' listener, runs in the background)"
 EARS="/Applications/Vector Ears.app"
-rm -rf "$EARS"
-mkdir -p "$EARS/Contents/MacOS" "$EARS/Contents/Resources"
-cp "$TMP/AppIcon.icns" "$EARS/Contents/Resources/AppIcon.icns"
-cat > "$EARS/Contents/Info.plist" <<EOF
+cat > "$TMP/Ears.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -237,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var quitting = false
     var lastStart = Date.distantPast
     var permissionAsked = false
-    var hotKey: EventHotKeyRef?
+    var hotKeys: [EventHotKeyRef?] = [nil, nil, nil]
 
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -249,9 +246,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleItem = NSMenuItem(title: "", action: #selector(toggle), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
-        let hint = NSMenuItem(title: "Shortcut: Control-Option-J", action: nil, keyEquivalent: "")
-        hint.isEnabled = false
-        menu.addItem(hint)
+        for text in ["Control-Option-C: talk to Claude", "Control-Option-V: talk to Jarvis", "Control-Option-J: microphone on/off"] {
+            let hint = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            menu.addItem(hint)
+        }
         menu.addItem(.separator())
         let open = NSMenuItem(title: "Open Vector", action: #selector(openApp), keyEquivalent: "")
         open.target = self
@@ -322,12 +321,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func registerHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.toggle() }
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &id)
+            let which = id.id
+            DispatchQueue.main.async {
+                guard let d = NSApp.delegate as? AppDelegate else { return }
+                if which == 1 { d.toggle() } else { d.listenNow(which == 2 ? "claude" : "jarvis") }
+            }
             return noErr
         }, 1, &spec, nil, nil)
-        let id = EventHotKeyID(signature: OSType(0x56454152), id: 1)
-        RegisterEventHotKey(UInt32(kVK_ANSI_J), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+        for (i, key) in [kVK_ANSI_J, kVK_ANSI_C, kVK_ANSI_V].enumerated() {
+            let id = EventHotKeyID(signature: OSType(0x56454152), id: UInt32(i + 1))
+            let err = RegisterEventHotKey(UInt32(key), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKeys[i])
+            if err != noErr { NSLog("Vector Ears: shortcut %d is taken (%d)", i + 1, err) }
+        }
+    }
+
+    // the listener picks this up within a tenth of a second, chimes and listens (even with the microphone off)
+    func listenNow(_ who: String) {
+        try? who.write(toFile: dataDir + "/listen_now", atomically: true, encoding: .utf8)
     }
 }
 
@@ -336,7 +350,17 @@ let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
 EOF
+# Only rebuild when it changed: macOS ties the microphone and "control Claude" permissions to this exact build.
+BUILD="$(cat "$TMP/main.swift" "$TMP/Ears.plist" | shasum -a 256 | cut -d' ' -f1)"
+if [ "$(cat "$EARS/Contents/Resources/build-id" 2>/dev/null)" = "$BUILD" ] && [ -x "$EARS/Contents/MacOS/VectorEars" ]; then
+  echo "   unchanged, so its permissions stay"
+else
+rm -rf "$EARS"
+mkdir -p "$EARS/Contents/MacOS" "$EARS/Contents/Resources"
+cp "$TMP/AppIcon.icns" "$EARS/Contents/Resources/AppIcon.icns"
+cp "$TMP/Ears.plist" "$EARS/Contents/Info.plist"
 if xcrun swiftc -O -o "$EARS/Contents/MacOS/VectorEars" "$TMP/main.swift" >/dev/null 2>"$TMP/swift.err"; then
+  echo "$BUILD" > "$EARS/Contents/Resources/build-id"
   echo "   built the native microphone launcher"
 else
   echo "   couldn't compile the launcher (install Xcode command line tools: xcode-select --install):"
@@ -350,12 +374,13 @@ EOF
 fi
 chmod +x "$EARS/Contents/MacOS/VectorEars"
 codesign --force --deep --sign - "$EARS" >/dev/null 2>&1 || true
+fi
 rm -rf "$TMP"
 # swap in the new Ears (menu bar mic switch) right away
 pkill -x VectorEars 2>/dev/null || true
 pkill -f "vector_companion.ears" 2>/dev/null || true
 sleep 1
-open -g "$EARS" 2>/dev/null && echo "   Vector Ears is in your menu bar (mic icon). Control-Option-J turns the mic on/off." || true
+open -g "$EARS" 2>/dev/null && echo "   Vector Ears is in your menu bar (mic icon). Control-Option-C: talk to Claude, Control-Option-V: talk to Jarvis, Control-Option-J: mic on/off." || true
 touch "$APP"  # refresh Finder/Dock icon cache
 
 echo

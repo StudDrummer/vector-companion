@@ -31,6 +31,7 @@ config.load_env()
 SR = 16000
 FRAME = 1280  # 80 ms, what openWakeWord expects
 STATUS = S.DATA_DIR / "ears.json"
+LISTEN_NOW = S.DATA_DIR / "listen_now"  # the menu bar app writes "claude" or "jarvis" here when you press a shortcut
 WHISPER = os.environ.get("EARS_WHISPER_MODEL", "small.en")
 QUICK = os.environ.get("EARS_QUICK_MODEL", "tiny.en")  # tiny model that only checks "did he say Jarvis?"
 WAKE_WORDS = {"jarvis": "Jarvis", "hey_jarvis": "Hey Jarvis", "hey_mycroft": "Hey Mycroft", "alexa": "Alexa"}
@@ -484,7 +485,22 @@ class Ears:
             if not self.prefs()["ears"].get("enabled", True):
                 # Mic off: the input stream is fully closed, so macOS shows no microphone indicator.
                 self.set(state="mic off", level=0.0, peak=0.0, mic_silent=False, error="")
-                time.sleep(1)
+                who = None
+                for _ in range(10):
+                    who = who or self.shortcut()
+                    if who:
+                        break
+                    time.sleep(0.1)
+                if who:  # the shortcuts work with the mic off: it opens for this one request, then closes
+                    try:
+                        with sd.InputStream(samplerate=SR, channels=1, dtype="int16", blocksize=FRAME,
+                                            callback=self._callback):
+                            self.drain()
+                            self.noise = float(np.median([self.rms(self.frame(3.0)) for _ in range(6)][2:]))
+                            self.push_to_talk(who)
+                    except Exception as e:  # noqa: BLE001
+                        log(f"shortcut failed: {e.__class__.__name__}: {e}")
+                    self.drain()
                 continue
             try:
                 with sd.InputStream(samplerate=SR, channels=1, dtype="int16", blocksize=FRAME,
@@ -535,6 +551,13 @@ class Ears:
                 log("mic off")
                 self.drain()
                 return  # run() closes the stream and waits until it's switched back on
+            who = self.shortcut()
+            if who:
+                self.drain()
+                self.push_to_talk(who)
+                self.after_conversation(lead)
+                seg, quiet, oww_hit, cued, seg_score = [], 0, False, False, 0.0
+                continue
             try:
                 f = self.frame()
             except queue.Empty:
@@ -638,6 +661,31 @@ class Ears:
             subprocess.Popen(["afplay", f"/System/Library/Sounds/{sound}.aiff"], stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
 
+    @staticmethod
+    def shortcut() -> "str | None":
+        """Was Control-Option-C (claude) or Control-Option-V (jarvis) just pressed?"""
+        try:
+            age = time.time() - LISTEN_NOW.stat().st_mtime
+            who = LISTEN_NOW.read_text().strip()
+            LISTEN_NOW.unlink()
+        except OSError:
+            return None
+        return who if age < 10 and who in ("claude", "jarvis") else None
+
+    def push_to_talk(self, who: str) -> None:
+        """A shortcut instead of the name: chime, then just talk."""
+        log(f"shortcut: {who}")
+        self.set(heard=self.state["heard"] + 1, state="hearing you")
+        self.cmd_level = 0.0
+        if who == "claude":
+            self.dictate("")
+            return
+        self.cue()
+        frames = self.record(wait_for_speech=6.0)
+        if frames:
+            self.cmd_level = self.level(frames)
+        self.conversation(frames, first=True, quiet_fail=True)
+
     def dictate(self, text: str) -> None:
         """"Claude, ...": keep listening until you've paused for 2 s, then type it all into the Claude app.
         Nothing here ever presses Return: sending is always yours."""
@@ -653,7 +701,10 @@ class Ears:
                 break
             if self.level(frames) < 0.45 * self.cmd_level:
                 break  # quieter than you: someone else in the room
+            self.cmd_level = self.cmd_level or self.level(frames)
             more = self.transcribe(frames, raw=True)
+            if not parts:  # "Claude, ..." out of habit after the shortcut
+                more = CLAUDE.sub("", more, count=1)
             if not NOTHING.fullmatch(more):
                 parts.append(more)
                 self.set(last_text=" ".join(parts))

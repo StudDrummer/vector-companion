@@ -126,6 +126,7 @@ class Robot:
 
 
 ROBOT = Robot()
+_WP_CAM_RETRY_AT = 0.0  # wire-pod's camera stream failed: use the companion until then
 
 
 def _load_json(p: Path, default):
@@ -789,23 +790,65 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(e)
 
     def _proxy_cam(self):
-        """Relay wire-pod's MJPEG camera stream (the browser can't load it cross-origin)."""
-        up = urllib.request.urlopen(f"{WIREPOD}/cam-stream?serial={ROBOT.v.serial}", timeout=10)
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", up.headers.get("Content-Type", "multipart/x-mixed-replace; boundary=--boundary"))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            while True:
-                chunk = up.read(16384)
+        """Live camera: wire-pod's MJPEG stream (the browser can't load it cross-origin), or frames from the
+        companion's own connection when wire-pod can't reach Vector."""
+        global _WP_CAM_RETRY_AT
+        up = None
+        if time.time() >= _WP_CAM_RETRY_AT:
+            try:
+                up = urllib.request.urlopen(f"{WIREPOD}/cam-stream?serial={ROBOT.v.serial}", timeout=4)
+                chunk = up.read1(16384)  # wire-pod can answer 200 and then never send a frame
                 if not chunk:
-                    break
+                    raise OSError("wire-pod sent no video")
+            except Exception:  # noqa: BLE001
+                if up is not None:
+                    up.close()
+                up = None
+                _WP_CAM_RETRY_AT = time.time() + 300  # don't make every visit wait for wire-pod to fail
+        if up is None:
+            return self._companion_cam()
+        try:
+            self._cam_headers(up.headers.get("Content-Type", "multipart/x-mixed-replace; boundary=--boundary"))
+            while chunk:
                 self.wfile.write(chunk)
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
+                chunk = up.read1(16384)
+        except OSError:
             pass  # viewer left: closing upstream stops wire-pod's stream
         finally:
             up.close()
+
+    def _companion_cam(self):
+        """One frame after another from the companion, as MJPEG. Ends when the viewer leaves."""
+        frame = cc.call("/capture?low=1", timeout=12)  # before the headers, so a failure is a real error
+        fails = 0
+        try:
+            self._cam_headers("multipart/x-mixed-replace; boundary=vectorframe")
+            self.wfile.write(b"--vectorframe\r\n")
+            while True:
+                if frame:
+                    # the boundary goes right after each frame: WebKit shows a frame once it sees the next boundary
+                    self.wfile.write(b"Content-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(frame)
+                                     + frame + b"\r\n--vectorframe\r\n")
+                    self.wfile.flush()
+                time.sleep(0.1)
+                try:
+                    frame = cc.call("/capture?low=1", timeout=12)
+                    fails = 0
+                except Exception:  # noqa: BLE001
+                    frame, fails = None, fails + 1
+                    if fails >= 3:
+                        break
+                    time.sleep(3)  # he's busy or reconnecting: don't pile up requests
+        except OSError:
+            pass  # viewer left
+        self.close_connection = True
+
+    def _cam_headers(self, ctype: str):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _static(self, rel: str):
         p = (STATIC / rel).resolve()

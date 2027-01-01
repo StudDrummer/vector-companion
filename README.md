@@ -194,8 +194,9 @@ Settings (wake word: Hey Jarvis / Hey Mycroft / Alexa, sensitivity, follow-ups, 
 
 **Write to Claude by voice:** start a sentence with "Claude, ..." or "Hey Claude, ..." and it's typed into the chat
 open in the Claude app, never sent, so you can edit it first. It types once you've paused for 2 seconds; end with
-"never mind" to drop it. Needs the wake word set to Jarvis, and Vector Ears turned on in System Settings >
-Privacy & Security > Accessibility (without that it copies the text for you to paste).
+"never mind" to drop it. Needs the wake word set to Jarvis. On macOS 27.3+, allow Vector Ears to control **Claude only**
+in System Settings > Privacy & Security > System & App Protection Override (before 27.3: Accessibility). Without that
+it copies the text and brings Claude to the front, and you press Command-V.
 
 **JARVIS voice:** with the JARVIS personality (or Voice set to JARVIS), he speaks with a Mac voice
 (Daniel, British, by default) streamed through his own speaker. Falls back to his robot voice automatically.

@@ -67,18 +67,17 @@ check("Jarvis still works", session(["Jarvis, what time is it?"]) == ([], ["what
 check("Jarvis named inside a Claude message", session(["Claude, make Jarvis funnier."]) == (["Make Jarvis funnier."], []))
 check("switched off", session(["Claude, fix the icon."], claude=False) == ([], []))
 
-# the Mac side: never Return, no line breaks, clipboard fallback
-check("script never presses Return", not any(w in mac.DRAFT_SCRIPT.lower() for w in ("key code", "return", "keystroke \"\\")))
-calls = []
-def fake(rc, err=""):
-    def run(a, **k):
-        calls.append((a, k)); return subprocess.CompletedProcess(a, rc if a[0] == "osascript" else 0, "", err)
-    return run
+# the Mac side: one line, and a copy to paste yourself when macOS won't let us
+from vector_companion import claude_app
+typed, calls = [], []
 mac._apps = lambda: {"claude": "/Applications/Claude.app"}
-mac.subprocess.run = fake(0)
-check("typed", mac.draft_to_claude('say "hi"\nthen stop') == "Typed into Claude, not sent.")
-check("one line, passed as data", calls[0][0][-1] == 'say "hi" then stop')
-calls.clear(); mac.subprocess.run = fake(1, "osascript is not allowed to send keystrokes. (1002)")
-check("no permission: copied instead", mac.draft_to_claude("hello").startswith("Copied") and
-      any(a == ["pbcopy"] and k["input"] == "hello" for a, k in calls))
+mac.subprocess.run = lambda a, **k: calls.append((a, k)) or subprocess.CompletedProcess(a, 0, "", "")
+claude_app.paste = lambda t: typed.append(t) or True
+check("typed", mac.draft_to_claude('say "hi"\nthen stop') == "Typed into Claude, not sent." and not calls)
+check("no line breaks", typed == ['say "hi" then stop'])
+def refuse(t): raise RuntimeError("broken")
+for name, f in {"not allowed": lambda t: False, "error": refuse}.items():
+    calls.clear(); claude_app.paste = f
+    check(f"{name}: copied instead", mac.draft_to_claude("hello").startswith("Copied") and
+          any(a == ["pbcopy"] and k["input"] == "hello" for a, k in calls))
 sys.exit(bool(fails))

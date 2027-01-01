@@ -475,6 +475,11 @@ class Ears:
         self.load()
         if self.robot:
             threading.Thread(target=self._busy_watch, daemon=True).start()
+        try:
+            from . import claude_app
+            log(f"allowed to type into Claude: {claude_app.allowed()}")
+        except Exception as e:  # noqa: BLE001
+            log(f"can't check access to Claude: {e}")
         while True:  # keep going through mic unplugs, sleep/wake, etc.
             if not self.prefs()["ears"].get("enabled", True):
                 # Mic off: the input stream is fully closed, so macOS shows no microphone indicator.

@@ -813,9 +813,28 @@ class Ears:
             log("follow-up: " + ("heard something" if frames else f"nothing in {window:.0f}s, back to 'Hey Jarvis'"))
 
 
+_lock = None
+
+
+def only_one() -> bool:
+    """Two listeners would answer everything twice. The lock goes away by itself when this process ends."""
+    global _lock
+    import fcntl
+    S.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _lock = open(S.DATA_DIR / "ears.lock", "w")
+    try:
+        fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
 def main(argv: list[str]) -> None:
     if "--setup" in argv:
         Ears.setup()
+        return
+    if "--test" not in argv and not only_one():
+        log("another listener is already running; this one is closing")
         return
     ears = Ears(robot="--test" not in argv)
     try:

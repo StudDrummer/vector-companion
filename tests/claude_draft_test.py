@@ -76,6 +76,15 @@ check("Jarvis shortcut", session(["what time is it?"], press="jarvis") == ([], [
 E.LISTEN_NOW.write_text("claude"); os.utime(E.LISTEN_NOW, (1, 1))
 check("an old press is ignored", E.Ears.shortcut() is None and not E.LISTEN_NOW.exists())
 
+# two listeners at once would do everything twice
+second = [sys.executable, "-c", "from vector_companion import ears; print(ears.only_one())"]
+root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+run2 = lambda: subprocess.run(second, cwd=root, capture_output=True, text=True).stdout.strip()
+check("first listener runs", E.only_one())
+check("second one closes", run2() == "False")
+E._lock.close()
+check("a restart works", run2() == "True")
+
 # the Mac side: one line, and a copy to paste yourself when macOS won't let us
 from vector_companion import claude_app
 typed, calls = [], []

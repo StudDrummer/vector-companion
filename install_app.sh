@@ -34,7 +34,6 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Vector</string>
   <key>NSAppleEventsUsageDescription</key><string>Jarvis reads your Calendar and Notes when you ask him to.</string>
-  <key>LSUIElement</key><true/>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -43,20 +42,77 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 mkdir -p "$ROOT/logs"
 LTMP="$(mktemp -d)"
+# Python's shared library. Vector.app loads it into its own process, so the Dock icon belongs to Vector.app.
+# (Starting python as a separate program makes the Dock show Python.app, whose rocket icon comes back on quit.)
+LIBPY="$("$PY" -c '
+import os, sysconfig
+g = lambda k: sysconfig.get_config_var(k) or ""
+names = [n for n in (g("LDLIBRARY"), g("INSTSONAME"), "libpython" + g("py_version_short") + ".dylib") if n]
+dirs = [d for d in (g("PYTHONFRAMEWORKPREFIX"), g("LIBDIR")) if d]
+found = [p for p in (os.path.join(d, n) for d in dirs for n in names) if os.path.isfile(p) and not p.endswith(".a")]
+print(found[0] if found else "")
+' || true)"
+build_launcher() {  # $1 = Python library to load ("" = start python as a separate program)
 cat > "$LTMP/main.swift" <<EOF
-// Vector.app launcher: starts the app with the right Python, logs every launch, and shows an alert
+// Vector.app launcher: runs the app with the right Python, logs every launch, and shows an alert
 // with the error if it fails to start (instead of quietly doing nothing).
 import AppKit
 import Foundation
 
 let root = "$ROOT"
 let py = "$PY"
+let libPython = "$1"
 let logPath = root + "/logs/app.log"
 if !FileManager.default.fileExists(atPath: logPath) { FileManager.default.createFile(atPath: logPath, contents: nil) }
+let selfCheck = CommandLine.arguments.contains("--self-check")
 let log = FileHandle(forWritingAtPath: logPath)
 log?.seekToEndOfFile()
-log?.write("\n=== Vector launched \(Date()) ===\n".data(using: .utf8)!)
+if !selfCheck { log?.write("\n=== Vector launched \(Date()) ===\n".data(using: .utf8)!) }
+let searchPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
+    + (ProcessInfo.processInfo.environment["PATH"] ?? "")
 
+func fail(_ msg: String) -> Never {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    app.activate(ignoringOtherApps: true)
+    let a = NSAlert()
+    a.messageText = "Vector couldn't start"
+    a.informativeText = msg
+    a.runModal()
+    exit(1)
+}
+
+func finish(_ status: Int32, _ started: Date) -> Never {
+    if status != 0 && Date().timeIntervalSince(started) < 20 {
+        let text = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+        let tail = text.split(separator: "\n").suffix(8).joined(separator: "\n")
+        fail("It stopped right away (code \(status)). Last lines of logs/app.log:\n\n" + tail)
+    }
+    exit(status)
+}
+
+// Normal route: Python runs inside this process, so macOS sees one app, Vector, with Vector's icon.
+typealias PyMain = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
+if !libPython.isEmpty, let lib = dlopen(libPython, RTLD_NOW | RTLD_GLOBAL), let sym = dlsym(lib, "Py_BytesMain") {
+    let pyMain = unsafeBitCast(sym, to: PyMain.self)
+    setenv("PATH", searchPath, 1)
+    _ = FileManager.default.changeCurrentDirectoryPath(root)
+    // argv[0] is the venv's python, which is how Python finds the venv's packages.
+    let words = selfCheck
+        ? [py, "-c", "import sys, webview, vector_companion.app.server; sys.exit(sys.prefix == sys.base_prefix)"]
+        : [py, "-m", "vector_companion.app"]
+    var argv: [UnsafeMutablePointer<CChar>?] = words.map { strdup(\$0) }
+    argv.append(nil)
+    if !selfCheck, let fd = log?.fileDescriptor { dup2(fd, 1); dup2(fd, 2) }
+    let started = Date()
+    let status = pyMain(Int32(words.count), &argv)
+    if selfCheck { exit(status) }
+    finish(status, started)
+}
+if selfCheck { exit(1) }
+
+// Fallback (library missing, e.g. Python was upgraded): start python as its own program.
+NSApplication.shared.setActivationPolicy(.accessory)  // that program has the Dock icon, so don't show two
 let p = Process()
 var args = ["-m", "vector_companion.app"]
 if FileManager.default.fileExists(atPath: "/usr/bin/arch") {
@@ -70,33 +126,25 @@ if p.executableURL == nil { p.executableURL = URL(fileURLWithPath: py) }
 p.arguments = args
 p.currentDirectoryURL = URL(fileURLWithPath: root)
 var env = ProcessInfo.processInfo.environment
-env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + (env["PATH"] ?? "")
+env["PATH"] = searchPath
 p.environment = env
 if let log = log { p.standardOutput = log; p.standardError = log }
-
-func fail(_ msg: String) -> Never {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
-    app.activate(ignoringOtherApps: true)
-    let a = NSAlert()
-    a.messageText = "Vector couldn't start"
-    a.informativeText = msg
-    a.runModal()
-    exit(1)
-}
 
 do { try p.run() } catch { fail("Couldn't run Python at \(py): \(error.localizedDescription)") }
 let started = Date()
 p.waitUntilExit()
-if p.terminationStatus != 0 && Date().timeIntervalSince(started) < 20 {
-    let text = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
-    let tail = text.split(separator: "\n").suffix(8).joined(separator: "\n")
-    fail("It stopped right away (code \(p.terminationStatus)). Last lines of logs/app.log:\n\n" + tail)
-}
-exit(p.terminationStatus)
+finish(p.terminationStatus, started)
 EOF
-if xcrun swiftc -O -o "$APP/Contents/MacOS/Vector" "$LTMP/main.swift" >/dev/null 2>"$LTMP/err"; then
-  echo "   built the native app launcher"
+xcrun swiftc -O -o "$APP/Contents/MacOS/Vector" "$LTMP/main.swift" >/dev/null 2>"$LTMP/err"
+}
+if build_launcher "$LIBPY"; then
+  if "$APP/Contents/MacOS/Vector" --self-check >/dev/null 2>"$LTMP/check"; then
+    echo "   built the native app launcher"
+  else
+    echo "   (Python can't run inside Vector.app, so the Dock icon may turn into Python's after quitting)"
+    tail -3 "$LTMP/check" | sed 's/^/     /'
+    build_launcher ""
+  fi
 else
   echo "   (couldn't compile the native launcher, using a script)"; sed 's/^/     /' "$LTMP/err" | head -3
   cat > "$APP/Contents/MacOS/Vector" <<EOF

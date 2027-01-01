@@ -18,6 +18,8 @@ def _mac_branding():
     """Show 'Vector' and our icon in the Dock/menu bar instead of 'Python'."""
     try:
         from Foundation import NSBundle  # pyobjc, installed with pywebview
+        if NSBundle.mainBundle().bundleIdentifier() == "com.studdrummer.vector":
+            return  # running inside Vector.app: macOS already uses its name and icon, also after quitting
         info = NSBundle.mainBundle().infoDictionary()
         info["CFBundleName"] = "Vector"
         info["CFBundleDisplayName"] = "Vector"

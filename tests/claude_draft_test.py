@@ -5,6 +5,8 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from vector_companion import ears as E, mac
 
+E.S.log = lambda *a: None  # keep test lines out of the real logs
+
 fails = 0
 def check(name, cond):
     global fails

@@ -261,6 +261,7 @@
         <div class="row"><div class="rl">Wake word</div><div class="rr"><div class="seg" data-k="ears.wake_word"><button data-v="jarvis">Jarvis</button><button data-v="hey_jarvis">Hey Jarvis</button><button data-v="hey_mycroft">Hey Mycroft</button><button data-v="alexa">Alexa</button></div></div></div>
         <div class="row"><div class="rl">Sensitivity<small>Higher hears you from farther away but may wake by accident</small></div><div class="rr grow"><input type="range" class="slider" min="0.1" max="0.9" step="0.1" data-k="ears.sensitivity"></div></div>
         <div class="row"><div class="rl">Follow-up questions without the wake word</div><div class="rr"><label class="sw"><input type="checkbox" data-k="ears.follow_up"><span></span></label></div></div>
+        <div class="row"><div class="rl">"Claude, ..." writes to Claude<small>Types what you say into the chat open in the Claude app. Never sends it. Needs the wake word set to Jarvis</small></div><div class="rr"><label class="sw"><input type="checkbox" data-k="ears.claude"><span></span></label></div></div>
         <div class="row"><div class="rl">Chime when he hears you</div><div class="rr"><label class="sw"><input type="checkbox" data-k="ears.chime"><span></span></label></div></div>
         <div class="row"><div class="rl">Not responding?<small>Restarts the listener. If macOS asks about the microphone, click Allow.</small></div><div class="rr"><button class="btn small" id="ears-restart">Restart Ears</button></div></div>
       </div>

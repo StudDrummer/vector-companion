@@ -48,7 +48,8 @@ DEFAULTS: dict = {
     "voice": {"engine": "auto", "mac_voice": "Daniel", "rate": 190, "volume": 80, "piper_voice": "en_GB-alan-medium",
               "speed": 1.0, "fx": True, "output": "mac", "mac_volume": 1.0},
     # "Hey Jarvis" through the Mac's microphone (Vector Ears)
-    "ears": {"enabled": True, "mode": "vector", "wake_word": "jarvis", "sensitivity": 0.5, "follow_up": True, "chime": True},
+    "ears": {"enabled": True, "mode": "vector", "wake_word": "jarvis", "sensitivity": 0.5, "follow_up": True, "chime": True,
+             "claude": True},  # "Claude, ..." types a draft into the Claude app (never sends it)
     "guard": {"notify": True, "save_photos": True},
     # Stanford OpenJarvis agent server (jarvis serve) for research / email / calendar / multi-step requests
     "openjarvis": {"enabled": True, "url": "http://127.0.0.1:8000", "model": "qwen3.5:4b"},

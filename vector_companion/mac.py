@@ -320,6 +320,58 @@ def ask_claude(question: str) -> str:
     return f"I've put that to Claude{_style_sir()}. It's on your screen."
 
 
+# Pastes into whatever chat is open in the Claude app. Checks Claude is really in front first, and never
+# presses Return, so nothing is sent. Your clipboard is put back afterwards.
+DRAFT_SCRIPT = '''on run argv
+  set oldClip to missing value
+  try
+    set oldClip to the clipboard as record
+  end try
+  set the clipboard to (item 1 of argv)
+  tell application "Claude" to activate
+  set inFront to false
+  repeat 40 times
+    tell application "System Events" to set inFront to (name of first process whose frontmost is true) is "Claude"
+    if inFront then exit repeat
+    delay 0.1
+  end repeat
+  if not inFront then error "Claude didn't come to the front"
+  delay 0.4
+  tell application "System Events" to keystroke "v" using command down
+  delay 0.6
+  if oldClip is not missing value then
+    try
+      set the clipboard to oldClip
+    end try
+  end if
+end run'''
+
+
+def _notify(text: str) -> None:
+    subprocess.run(["osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "Vector"',
+                    "-e", "end run", text], capture_output=True, timeout=10)
+
+
+def draft_to_claude(text: str) -> str:
+    """Type text into the open chat in the Claude app WITHOUT sending it, so you can edit it first."""
+    text = re.sub(r"\s+", " ", text).strip()  # one line: a line break could count as Return
+    if "claude" not in _apps():
+        subprocess.Popen(["open", "https://claude.ai/new?q=" + urllib.parse.quote(text)])
+        return "Typed into a new chat on claude.ai, not sent."
+    r = subprocess.run(["osascript", "-e", DRAFT_SCRIPT, text], capture_output=True, text=True, timeout=25)
+    if r.returncode == 0:
+        return "Typed into Claude, not sent."
+    err = r.stderr.strip()
+    S.log("ears", f"typing into Claude failed: {err[:200]}")
+    subprocess.run(["pbcopy"], input=text, text=True, timeout=5, env={**os.environ, "LC_ALL": "en_US.UTF-8"})
+    if re.search(r"not allowed|assistive|-1743|-1719|-25211|\(1002\)", err, re.I):
+        _notify("Your message is copied: press Command-V. To have it typed for you, turn on Vector Ears in "
+                "System Settings > Privacy & Security > Accessibility.")
+        return "Copied, not typed: Vector Ears needs Accessibility permission (System Settings > Privacy & Security)."
+    _notify("Couldn't type into Claude. Your message is copied: press Command-V.")
+    return "Couldn't type it, so it's on your clipboard."
+
+
 # ------------------------------------------------------------------ music (Spotify app, or Apple Music)
 def _player() -> str:
     apps = _apps()

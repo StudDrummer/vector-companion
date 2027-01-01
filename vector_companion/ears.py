@@ -7,6 +7,8 @@ Wi-Fi to WirePod, so it fails when his connection hiccups. This runs on the Mac 
   ->  Whisper speech-to-text (offline)  ->  skills / AI brain  ->  Vector answers out loud
   ->  stays listening ~5 s for a follow-up, no wake word needed (like a real conversation)
 
+"Claude, ..." (or "Hey Claude, ...") types what you say into the Claude app and never sends it, so you can edit it.
+
 Runs inside "Vector Ears.app" (so macOS asks once for the microphone). Status: ~/.vector-companion/ears.json
   python -m vector_companion.ears           run it
   python -m vector_companion.ears --setup   download the wake word + speech models
@@ -34,6 +36,15 @@ QUICK = os.environ.get("EARS_QUICK_MODEL", "tiny.en")  # tiny model that only ch
 WAKE_WORDS = {"jarvis": "Jarvis", "hey_jarvis": "Hey Jarvis", "hey_mycroft": "Hey Mycroft", "alexa": "Alexa"}
 # how Whisper tends to spell "Jarvis" when it's said fast
 NAME = re.compile(r"\b(jarvis|jarvas|jarvi|jervis|javis|jarviss|jaarvis|garvis|charvis|j\.a\.r\.v\.i\.s)\b", re.I)
+# "Claude, ..." / "Hey Claude, ...": only at the start of a sentence, so mentioning Claude doesn't count
+_HEY = r"(?:hey|ok|okay|hi|yo)[\s,.!]+"
+CLAUDE_MAYBE = re.compile(rf"^\W*(?:{_HEY})?(?:[ck]l(?:au|ou|aw|o)d\w*|claw|clot)\b", re.I)  # the tiny model's guesses
+CLAUDE = re.compile(rf"^\W*(?:{_HEY}(?:claude?|clawed|klaud|clod|cloud)\b(?!['\u2019]s)"
+                    r"|(?:claude?|clawed|klaud|clod)\b(?!['\u2019]s|\s+(?:is|isn['\u2019]t|was|wasn['\u2019]t|has|had|and|or|said|says|"
+                    r"told|gave|made|thinks|thought|does|doesn['\u2019]t|did|didn['\u2019]t)\b)"
+                    r"|cloud(?=[,.!?]))[\s,.!?:;-]*", re.I)
+CANCEL = re.compile(r"\W*(never ?mind|cancel( that)?|forget it|scratch that)\W*", re.I)
+NOTHING = re.compile(r"(thank you|thanks for watching|you|bye|\.+|\W*)[.!]?", re.I)  # what Whisper "hears" in silence
 END_QUIET = 7  # 80 ms frames of quiet that end a sentence (0.56 s) when the turn model isn't available
 TURN_URL = "https://huggingface.co/soniqo/Smart-Turn-v3.2-ONNX/resolve/main/smart-turn-v3.2-int8.onnx"
 TURN_FILE = S.DATA_DIR / "models" / "smart-turn-v3.2-int8.onnx"
@@ -108,6 +119,7 @@ class Ears:
         self.handed_off = False
         self.noise = 200.0
         self.turn = None
+        self._maybe_claude = False  # the last quick check sounded like "Claude, ..."
 
     _prefs = (0.0, {})
 
@@ -206,17 +218,21 @@ class Ears:
         return self.quick
 
     def heard_name(self, frames) -> bool:
-        """Fast check on the first ~3 s of a sentence: was Jarvis said? (~0.1 s)"""
+        """Fast check on the first ~3 s of a sentence: was it for Jarvis, or for Claude? (~0.1 s)"""
+        claude = self.prefs()["ears"].get("claude", True)
         import numpy as np
         audio = np.concatenate(frames[: int(3.2 * SR / FRAME)]).astype(np.float32) / 32768.0
         short = len(frames) * FRAME / SR < 1.6
         if short:  # a lone "Jarvis" needs the better ear; and then that transcript is the final one
             self._last_full = self.transcribe(frames, raw=True)
-            return bool(NAME.search(self._last_full))
+            self._maybe_claude = bool(claude and CLAUDE.match(self._last_full))
+            return bool(NAME.search(self._last_full) or (claude and CLAUDE.match(self._last_full)))
         self._last_full = None
         segs, _ = self._quick().transcribe(audio, language="en", beam_size=1, vad_filter=False,
                                            condition_on_previous_text=False, without_timestamps=True)
-        return bool(NAME.search(" ".join(x.text for x in segs)))
+        text = " ".join(x.text for x in segs)
+        self._maybe_claude = bool(claude and CLAUDE_MAYBE.match(text))
+        return self._maybe_claude or bool(NAME.search(text))
 
     # ------------------------------------------------------------ audio
     def _callback(self, indata, frames, t, status):
@@ -261,7 +277,8 @@ class Ears:
         top = vals[len(vals) // 2:] or vals
         return top[len(top) // 2]
 
-    def record(self, wait_for_speech: float, first=None, force: bool = False) -> "list | None":
+    def record(self, wait_for_speech: float, first=None, force: bool = False,
+               longest: float = 15) -> "list | None":
         """Collect frames until ~0.8 s of quiet after speech. None if nobody spoke within wait_for_speech."""
         frames = list(first or [])
         talk = max(self.noise * 2.0, 18.0)  # relative to this room's background noise (quiet mics are fine)
@@ -287,7 +304,7 @@ class Ears:
                 continue
             frames.append(f)
             quiet = 0 if loud else quiet + 1
-            if (quiet and self.finished(frames, quiet)) or len(frames) * FRAME / SR > 15:
+            if (quiet and self.finished(frames, quiet)) or len(frames) * FRAME / SR > longest:
                 return frames
 
     _vocab = (0.0, "")
@@ -576,11 +593,20 @@ class Ears:
                 continue
             recent = prev if prev and time.time() - prev_end < dur + 1.5 else []
             prev = []
-            if not was_cued:
+            maybe_claude = not hit and self._maybe_claude
+            if not was_cued and not maybe_claude:
                 self.cue()
             check = time.time() - t0
             text = (getattr(self, "_last_full", None) if not hit else None) or self.transcribe(frames, raw=True)
             self._last_full = None
+            if p.get("claude", True) and CLAUDE.match(text):  # before Jarvis: "Claude, make Jarvis funnier"
+                self.cmd_level = self.level(frames)
+                self.set(heard=self.state["heard"] + 1)
+                self.dictate(CLAUDE.sub("", text, count=1))
+                self.after_conversation(lead)
+                continue
+            if maybe_claude and not was_cued and NAME.search(text):
+                self.cue()
             if not NAME.search(text) and not (hit and best >= 0.8):
                 log(f"false alarm (quick check heard the name, full pass heard {text[:60]!r})")
                 continue
@@ -601,6 +627,45 @@ class Ears:
                 self.conversation(self.record(wait_for_speech=5.0), first=True, quiet_fail=True)
             self.after_conversation(lead)
 
+    def chime(self, sound: str):
+        if self.prefs()["ears"].get("chime", True):
+            self.mark_busy(0.45)
+            subprocess.Popen(["afplay", f"/System/Library/Sounds/{sound}.aiff"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+
+    def dictate(self, text: str) -> None:
+        """"Claude, ...": keep listening until you've paused for 2 s, then type it all into the Claude app.
+        Nothing here ever presses Return: sending is always yours."""
+        from . import mac
+        parts = [text.strip()] if re.search(r"\w", text) else []
+        if not parts:  # just "Claude": the chime says go ahead
+            self.chime("Tink")
+        self.set(state="writing to Claude", last_text=" ".join(parts))
+        t0 = time.time()
+        while time.time() - t0 < 180:
+            frames = self.record(wait_for_speech=2.0 if parts else 6.0, longest=28)
+            if not frames:
+                break
+            if self.level(frames) < 0.45 * self.cmd_level:
+                break  # quieter than you: someone else in the room
+            more = self.transcribe(frames, raw=True)
+            if not NOTHING.fullmatch(more):
+                parts.append(more)
+                self.set(last_text=" ".join(parts))
+        if not parts or CANCEL.fullmatch(parts[-1]):
+            log("Claude draft: " + ("cancelled" if parts else "didn't catch any words"))
+            self.set(last_text="(nothing typed to Claude)", last_reply="")
+            return
+        draft = " ".join(parts)
+        draft = draft[0].upper() + draft[1:]
+        try:
+            result = mac.draft_to_claude(draft)
+        except Exception as e:  # noqa: BLE001
+            result = f"Couldn't type it into Claude: {e}"[:200]
+        self.chime("Pop")
+        log(f"Claude draft: {len(draft)} characters. {result}")
+        self.set(last_text=draft, last_reply=result)
+
     def game_turn(self, frames) -> bool:
         """In blackjack or a quiz you don't need to say 'Jarvis' first: 'hit', 'stand', or a quiz answer
         goes straight in."""
@@ -608,7 +673,7 @@ class Ears:
         if ref and self.level(frames) < 0.45 * ref:
             return False  # quieter than you: someone else in the room
         text = self.transcribe(frames)
-        if not text:
+        if not text or (self.prefs()["ears"].get("claude", True) and CLAUDE.match(text)):
             return False
         if self.game == "blackjack" and not GAME_WORDS.search(text):
             return False

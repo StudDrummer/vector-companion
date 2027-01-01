@@ -192,6 +192,11 @@ spots of "Hey Vector": his small microphones and his Wi-Fi link to WirePod.
 Settings (wake word: Hey Jarvis / Hey Mycroft / Alexa, sensitivity, follow-ups, chime) are on the
 **Hey Jarvis** page. If it doesn't respond, click Restart Ears and allow the microphone.
 
+**Write to Claude by voice:** start a sentence with "Claude, ..." or "Hey Claude, ..." and it's typed into the chat
+open in the Claude app, never sent, so you can edit it first. It types once you've paused for 2 seconds; end with
+"never mind" to drop it. Needs the wake word set to Jarvis, and Vector Ears turned on in System Settings >
+Privacy & Security > Accessibility (without that it copies the text for you to paste).
+
 **JARVIS voice:** with the JARVIS personality (or Voice set to JARVIS), he speaks with a Mac voice
 (Daniel, British, by default) streamed through his own speaker. Falls back to his robot voice automatically.
 

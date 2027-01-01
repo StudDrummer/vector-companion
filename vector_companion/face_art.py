@@ -303,6 +303,17 @@ def claude_logo() -> Image.Image:
     return _done(im, 0)
 
 
+def duet_logo() -> Image.Image:
+    """Claude Duet's picture. Its line is black, which his screen can't show on black, so the picture's own cream
+    background fills the whole screen. Trimmed a little above and below to make the drawing larger."""
+    with Image.open(Path(__file__).with_name("duet_logo.png")) as src:
+        pic = src.convert("RGB")
+    im = Image.new("RGB", (W * K, H * K), pic.getpixel((3, 3)))
+    pic = pic.crop((0, 64, 512, 452)).resize((round(512 * H * K / 388), H * K), Image.LANCZOS)
+    im.paste(pic, ((W * K - pic.width) // 2, 0))
+    return _done(im, 0)
+
+
 def ai_input(label: str = "CLAUDE") -> Image.Image:
     def g(d):
         cx, cy = W * K / 2, 220
@@ -586,4 +597,4 @@ def _jarvis_style() -> bool:
 ICONS = {"heart": heart, "check": check, "x": cross, "question": question, "camera": camera, "thinking": thinking_dots,
          "ai_done": ai_done, "ai_input": ai_input, "terminal_ok": lambda: terminal(True),
          "terminal_fail": lambda: terminal(False), "moon": moon, "listening": listening, "talking": talking,
-         "jarvis": jarvis_idle, "claude": claude_logo}
+         "jarvis": jarvis_idle, "claude": claude_logo, "duet": duet_logo}

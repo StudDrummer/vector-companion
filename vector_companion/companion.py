@@ -142,6 +142,13 @@ def mentions_claude(text: str) -> bool:
     return bool(re.search(r"\bclaude\b", text or "", re.I))
 
 
+def claude_picture(text: str):
+    """What to draw while he says this: Duet's picture, Claude's logo, or None."""
+    if re.search(r"\bclaude duet\b", text or "", re.I):
+        return face_art.duet_logo
+    return face_art.claude_logo if mentions_claude(text) else None
+
+
 def jarvis_mode() -> bool:
     """Jarvis mode: Vector's own personality is switched off and he's purely the AI's body.
     Vector mode: his playful self, with all of Jarvis's skills still a voice command away."""
@@ -1022,14 +1029,14 @@ class Companion:
             log(f"night mode: not speaking ({text[:60]!r})")
             return
         self.speaking_until = time.time() + 2 + len(text) / 12
-        logo = mentions_claude(text) and self.connected and not self._face_busy()
+        logo = claude_picture(text) if self.connected and not self._face_busy() else None
         spoken = threading.Event()
         try:
             eng, out = self.voice_engine(), self.voice_output()
             if eng == "robot":
                 def own_voice(rb):
                     if logo:  # his own voice animates his face, so keep putting the logo back until he's done
-                        self._claude_logo(rb, 2.5, until=spoken)
+                        self._claude_logo(rb, logo, 2.5, until=spoken)
                     rb.behavior.say_text(text)
                 if r is None:
                     with self.control() as r2:
@@ -1045,7 +1052,7 @@ class Companion:
             player = None
             mac_done = False
             if logo:
-                self._claude_logo(r, max(secs + 0.5, 2.5))
+                self._claude_logo(r, logo, max(secs + 0.5, 2.5))
             if out in ("mac", "both"):
                 vol = max(0.0, min(2.0, float(S.load()["voice"].get("mac_volume") or 1.0)))
                 if out == "mac" and not logo and self.connected and not self._face_busy():
@@ -1082,12 +1089,12 @@ class Companion:
             spoken.set()
             self.speaking_until = time.time() + 0.6
 
-    def _claude_logo(self, r, seconds: float, until: threading.Event | None = None):
-        """Claude's logo on his face while he talks about Claude, without holding up the voice. r: the robot
+    def _claude_logo(self, r, picture, seconds: float, until: threading.Event | None = None):
+        """Claude's logo (or Duet's) on his face while he talks about Claude, without holding up the voice. r: the robot
         when the caller already holds control (its lock belongs to that thread), else None.
         until: keep re-sending the picture until this is set."""
         def draw():
-            img = face_art.claude_logo()
+            img = picture()
             while True:
                 if r is None:
                     with self.control(wait=4) as r2:
@@ -1105,7 +1112,8 @@ class Companion:
         return bool(self.mirror_on or (bj and bj.active) or (self.quiz and self.quiz.active))
 
     def announce(self, text: str, icon: str = "check"):
-        img = face_art.ICONS.get(icon, face_art.check)()
+        duet = claude_picture(text) is face_art.duet_logo  # Duet's picture replaces the badge, start to finish
+        img = (face_art.duet_logo if duet else face_art.ICONS.get(icon, face_art.check))()
         with self.control() as r:
             self.show(img, 1.4, with_control=r)
             self.speak(r, text)

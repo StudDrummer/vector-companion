@@ -52,6 +52,16 @@ c = run("Claude is done.", engine="robot")
 check("his own voice: logo kept up while he talks, then stops", len(c.shown) == 2 and SPOKEN[-1] == "Claude is done.")
 c = run("Claude is done.", busy=True)
 check("cards / camera view / quiz aren't covered", not c.shown)
+DUET = face_art.duet_logo().tobytes()
+c = run("Sir, Claude Duet finished: the form.")
+check("Claude Duet: Duet's picture, not Claude's logo", [s[0] for s in c.shown] == [DUET] and DUET != LOGO)
+c = Fake(); badges = []
+c.show = lambda img, seconds, with_control=None: badges.append(img.tobytes())
+c.speak = lambda r, text: None
+c.announce("Claude Duet needs access: your sign-in.", "ai_input")
+check("Duet updates: picture before and after he talks", badges == [DUET, DUET])
+badges.clear(); c.announce("Claude finished.", "ai_done")
+check("other Claude updates keep their badge", badges == [face_art.ICONS["ai_done"]().tobytes()] * 2)
 n = len(SPOKEN); night[0] = True
 c = run("Claude is done.")
 check("night mode: no logo, no sound", not c.shown and len(SPOKEN) == n)

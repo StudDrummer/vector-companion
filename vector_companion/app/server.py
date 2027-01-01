@@ -797,8 +797,9 @@ class Handler(BaseHTTPRequestHandler):
         if time.time() >= _WP_CAM_RETRY_AT:
             try:
                 up = urllib.request.urlopen(f"{WIREPOD}/cam-stream?serial={ROBOT.v.serial}", timeout=4)
-                chunk = up.read1(16384)  # wire-pod can answer 200 and then never send a frame
-                if not chunk:
+                chunk = up.read1(16384)
+                # when it can't reach him, wire-pod answers 200 with the error as plain text, or with nothing
+                if not chunk or not up.headers.get("Content-Type", "").startswith("multipart/"):
                     raise OSError("wire-pod sent no video")
             except Exception:  # noqa: BLE001
                 if up is not None:

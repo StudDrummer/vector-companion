@@ -19,6 +19,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -135,6 +136,10 @@ def port_open(host: str, port: int, timeout: float) -> bool:
 
 class VectorOffline(RuntimeError):
     pass
+
+
+def mentions_claude(text: str) -> bool:
+    return bool(re.search(r"\bclaude\b", text or "", re.I))
 
 
 def jarvis_mode() -> bool:
@@ -1017,14 +1022,20 @@ class Companion:
             log(f"night mode: not speaking ({text[:60]!r})")
             return
         self.speaking_until = time.time() + 2 + len(text) / 12
+        logo = mentions_claude(text) and self.connected and not self._face_busy()
+        spoken = threading.Event()
         try:
             eng, out = self.voice_engine(), self.voice_output()
             if eng == "robot":
+                def own_voice(rb):
+                    if logo:  # his own voice animates his face, so keep putting the logo back until he's done
+                        self._claude_logo(rb, 2.5, until=spoken)
+                    rb.behavior.say_text(text)
                 if r is None:
                     with self.control() as r2:
-                        r2.behavior.say_text(text)
+                        own_voice(r2)
                 else:
-                    r.behavior.say_text(text)
+                    own_voice(r)
                 return
             t0 = time.time()
             audio, sr = self._render(text, eng)
@@ -1033,9 +1044,11 @@ class Companion:
             self.speaking_until = time.time() + secs + 1
             player = None
             mac_done = False
+            if logo:
+                self._claude_logo(r, max(secs + 0.5, 2.5))
             if out in ("mac", "both"):
                 vol = max(0.0, min(2.0, float(S.load()["voice"].get("mac_volume") or 1.0)))
-                if out == "mac" and self.connected and not self._face_busy():
+                if out == "mac" and not logo and self.connected and not self._face_busy():
                     threading.Thread(target=lambda: _safe(self.face, "talking", "", secs + 0.3), daemon=True).start()
                 if out == "mac" and tts.play_on_mac(audio, sr, vol):
                     mac_done = True  # played in-process, device kept warm between sentences
@@ -1066,7 +1079,25 @@ class Companion:
                     player.kill()
             log(f"speech timing: voice {t_synth:.2f}s, total {time.time() - t0:.1f}s for {secs:.1f}s of audio ({eng} -> {out})")
         finally:
+            spoken.set()
             self.speaking_until = time.time() + 0.6
+
+    def _claude_logo(self, r, seconds: float, until: threading.Event | None = None):
+        """Claude's logo on his face while he talks about Claude, without holding up the voice. r: the robot
+        when the caller already holds control (its lock belongs to that thread), else None.
+        until: keep re-sending the picture until this is set."""
+        def draw():
+            img = face_art.claude_logo()
+            while True:
+                if r is None:
+                    with self.control(wait=4) as r2:
+                        self.put_screen(r2, img, seconds)
+                    self.ctl_last = time.time() + seconds  # keep control while it's showing
+                else:
+                    self.put_screen(r, img, seconds)
+                if until is None or until.wait(1.5):
+                    return
+        threading.Thread(target=lambda: _safe(draw), daemon=True).start()
 
     def _face_busy(self) -> bool:
         """Don't cover the cards, the camera view or a quiz with the talking face."""

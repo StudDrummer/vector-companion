@@ -65,7 +65,7 @@ def _c(path, body, timeout=20):
 @mcp.tool()
 def vector_show_on_face(text: str = "", icon: str = "", seconds: float = 4) -> str:
     """Show something on Vector's face screen for a few seconds: short text (a few words)
-    or an icon: heart, check, x, question, camera, thinking."""
+    or an icon: heart, check, x, question, camera, thinking, claude."""
     _c("/face", {"text": text, "icon": icon, "seconds": seconds})
     return "shown"
 

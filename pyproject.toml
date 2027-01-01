@@ -24,4 +24,5 @@ vector-app = "vector_companion.app.__main__:main"
 packages = ["vector_companion", "vector_companion.app", "vector_companion.app.static"]
 
 [tool.setuptools.package-data]
+"vector_companion" = ["*.png"]
 "vector_companion.app.static" = ["*"]

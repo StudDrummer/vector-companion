@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import time
+from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
@@ -290,6 +291,16 @@ def ai_done(label: str = "CLAUDE") -> Image.Image:
         _ring(d, cx, cy, 108, GREEN, 12)
         d.line([(cx - 50, cy + 4), (cx - 12, cy + 42), (cx + 56, cy - 40)], fill=GREEN, width=20, joint="curve")
     return _badge(label, ORANGE, g)
+
+
+def claude_logo() -> Image.Image:
+    """Claude's logo, shown while he says something about Claude. No glow, so its colour stays true."""
+    im, _ = _hi()
+    size = 88 * K
+    with Image.open(Path(__file__).with_name("claude_logo.png")) as src:
+        logo = src.convert("RGBA").resize((size, size), Image.LANCZOS)
+    im.paste(logo, ((W * K - size) // 2, (H * K - size) // 2), logo)
+    return _done(im, 0)
 
 
 def ai_input(label: str = "CLAUDE") -> Image.Image:
@@ -575,4 +586,4 @@ def _jarvis_style() -> bool:
 ICONS = {"heart": heart, "check": check, "x": cross, "question": question, "camera": camera, "thinking": thinking_dots,
          "ai_done": ai_done, "ai_input": ai_input, "terminal_ok": lambda: terminal(True),
          "terminal_fail": lambda: terminal(False), "moon": moon, "listening": listening, "talking": talking,
-         "jarvis": jarvis_idle}
+         "jarvis": jarvis_idle, "claude": claude_logo}

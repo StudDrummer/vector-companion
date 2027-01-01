@@ -94,6 +94,11 @@ Tools: `vector_say`, `vector_look` (camera photo Claude can see), `vector_drive`
 `vector_lift`, `vector_eyes`, `vector_action` (dance, explore, fetch_cube, go_to_charger...),
 `vector_listen`, `vector_status`, `vector_faces`, `vector_learn_face`.
 
+`vector_claude_update(status, summary, source)` is for Claude's own tasks: done, needs_access, needs_answer or
+problem. Claude Code on this Mac announces itself through hooks (section 6); Claude Duet and other cloud chats have
+no hooks here, so they call this tool. They can only reach it while the Claude app is open on this Mac and the chat
+is allowed to use it. To set it up in Duet, tell it once to call the tool when a task finishes or needs you.
+
 Try: *"When the tests pass, have Vector say so and dance."* or *"Look through Vector's camera: is my
 lab notebook on the desk?"*
 

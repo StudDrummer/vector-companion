@@ -177,6 +177,43 @@ def recent(kind: str) -> dict | None:
         return None
 
 
+# ------------------------------------------------------------------ updates Claude sends itself (Duet, projects)
+UPDATES = {  # status: (sentence, face badge, setting that turns it off)
+    "done": ("Claude{who} finished{what}", "ai_done", "claude_done"),
+    "needs_access": ("Claude{who} needs access{what}", "ai_input", "claude_input"),
+    "needs_answer": ("Claude{who} needs your answer{what}", "ai_input", "claude_input"),
+    "problem": ("Claude{who} hit a problem{what}", "x", "claude_input"),
+}
+
+
+def claude_update(status: str, summary: str, source: str = "") -> str:
+    """Claude in the cloud has no hooks on this Mac, so it reports here itself (MCP tool vector_claude_update).
+    Returns what really happened, so Claude never believes he spoke when he didn't."""
+    if status not in UPDATES:
+        return f"unknown status; use one of {', '.join(UPDATES)}"
+    sentence, icon, pref = UPDATES[status]
+    summary, source = " ".join(plain(summary).split()[:30]), plain(source)[:40]
+    text = address() + (sentence.format(who=f" {source}" if source else "", what=f": {summary}" if summary else ""))
+    if text[-1] not in ".!?":
+        text += "."
+    S.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if status == "done":
+        remember("claude", {"project": source, "summary": summary, "seconds": 0})
+    prefs = S.load()
+    if not prefs["notify"][pref]:
+        S.log("hook", f"update {status}: turned off in settings")
+        return "not spoken: these announcements are turned off in the Vector app"
+    if S.in_quiet_hours(prefs):
+        S.log("hook", f"update {status}: skipped (quiet hours): {text}")
+        return "not spoken: it's quiet hours, and Vector stays silent. Don't retry with another Vector tool."
+    from .companion_client import call
+    r = call("/announce", {"text": text, "icon": icon}, timeout=60)
+    if isinstance(r, dict) and r.get("ok") is False:
+        raise RuntimeError(r.get("error"))
+    S.log("hook", f"update {status}: said '{text}' (+{icon})")
+    return f"spoken: {text}"
+
+
 # ------------------------------------------------------------------ main entry
 def detach() -> bool:
     """Fork so Claude Code / the shell never waits on Vector. Returns True in the parent."""

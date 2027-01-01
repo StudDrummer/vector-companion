@@ -29,9 +29,31 @@ def bot() -> Vector:
     return _bot
 
 
+NIGHT = "Refused: it's quiet hours, so Vector makes no sound and doesn't move."
+
+
+def _quiet() -> bool:
+    from . import settings as S
+    return S.in_quiet_hours()
+
+
+@mcp.tool()
+def vector_claude_update(status: str, summary: str, source: str = "") -> str:
+    """Tell the user out loud, through Vector, how your own task is going. Use it when a task they're waiting on is
+    finished (status "done"), or you can't go on without them: "needs_access" (a sign-in, permission or approval),
+    "needs_answer" (a question or decision), or "problem" (it failed). One call per event, not for progress.
+    summary: a few plain words that read well after "finished:" or "needs access:", such as "the science fair form"
+    or "your Gmail sign-in". Leave out private details, codes and message contents: anyone in the room can hear it.
+    source: which Claude you are, such as "Duet". Silent in quiet hours; the result says if he spoke."""
+    from . import notify
+    return notify.claude_update(status, summary, source)
+
+
 @mcp.tool()
 def vector_say(text: str) -> str:
     """Say the text out loud in Jarvis's voice (keep it short and plain; no markdown)."""
+    if _quiet():
+        return NIGHT
     try:
         _c("/say", {"text": text[:400]}, timeout=60)
     except Exception:  # noqa: BLE001  (companion not running: his own voice via wire-pod)
@@ -126,6 +148,8 @@ def vector_drive(left_mm_s: float, right_mm_s: float, seconds: float) -> str:
     """Drive the wheels. Speeds -200..200 mm/s; equal = straight, opposite = spin. Max 10 s.
     Be careful near table edges."""
     from . import settings as S
+    if S.in_quiet_hours():
+        return NIGHT
     if S.load()["safety"]["dock_lock"]:
         return "Refused: the dock lock is on (his battery is dead), so he must stay on the charger."
     bot().drive(left_mm_s, right_mm_s, seconds)
